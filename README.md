@@ -37,7 +37,7 @@ The original project code in this repository is licensed under Apache 2.0. This 
 - MQTT status LED default: `GPIO2`, active-high
 - Broker default: `mqtt://broker.example.com:1883`
 - Sparkplug group ID: `home`
-- Sparkplug node ID: `sensor`
+- Sparkplug node ID: `node-<8 hex digits>`, generated on first boot and stored in NVS (see [Node ID](#node-id))
 - Publish unit: `Celsius`
 
 ## Local Configuration
@@ -73,13 +73,19 @@ The node publishes these Sparkplug metrics:
 `synthetic_sinewave` is a generated float in the range `0..100`. It is sampled and published once per second using a 20-second sine period, so normal steady-state `NDATA` traffic occurs at `1 Hz`.
 
 ## Sparkplug Topics
-The firmware uses these exact node-level topics:
+The firmware uses these node-level topics, where `<node_id>` is the [generated node ID](#node-id):
 
-- `spBv1.0/home/NBIRTH/sensor`
-- `spBv1.0/home/NDATA/sensor`
-- `spBv1.0/home/NDEATH/sensor`
-- subscribes to `spBv1.0/home/NCMD/sensor`
+- `spBv1.0/home/NBIRTH/<node_id>`
+- `spBv1.0/home/NDATA/<node_id>`
+- `spBv1.0/home/NDEATH/<node_id>`
+- subscribes to `spBv1.0/home/NCMD/<node_id>`
 - subscribes to `STATE/<primary_host_id>` when a Primary Host is configured
+
+### Node ID
+
+On first boot the firmware generates a random node ID of the form `node-xxxxxxxx` and stores it in NVS under the `app_config` namespace. Later boots reuse the stored ID. The console prints the ID at boot (`generated node_id: ...` or `loaded node_id from NVS: ...`). To assign a new ID, run `reset_name` on the console and restart.
+
+To use a fixed ID instead, set `.sparkplug.node_id` in [components/app_config/app_config.c](components/app_config/app_config.c). The firmware then skips NVS.
 
 Implemented message types:
 
@@ -122,6 +128,7 @@ The UART console exposes:
 - `disconnect_sim [status|on|off]`
 - `publish`
 - `rebirth`
+- `reset_name`
 - `restart`
 
 `disconnect_sim` control notes:

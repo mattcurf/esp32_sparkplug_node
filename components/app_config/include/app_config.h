@@ -26,10 +26,6 @@ typedef struct {
     const char *password;
     const char *group_id;
     const char *node_id;
-    const char *topic_nbirth;
-    const char *topic_ndata;
-    const char *topic_ndeath;
-    const char *topic_ncmd;
     const char *metric_bdseq_name;
     const char *metric_rebirth_name;
     const char *metric_temperature_name;
