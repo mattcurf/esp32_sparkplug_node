@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+profile="$HOME/.bash_profile"
+if ! grep -Fqx '# Sparkplug orb toolchains' "$profile" 2>/dev/null; then
+    cat >> "$profile" <<EOF
+
+# Sparkplug orb toolchains
+[[ ! -f ~/.cargo/env ]] || source ~/.cargo/env
+if [[ \$PWD/ == "$PWD/"* && -z \${IDF_PATH:-} && -f ~/.espressif/frameworks/esp-idf-v6.0/export.sh ]]; then
+    source ~/.espressif/frameworks/esp-idf-v6.0/export.sh >/dev/null
+fi
+EOF
+fi

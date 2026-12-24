@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+missing=()
+for package in build-essential flex bison gperf cmake ninja-build ccache libffi-dev libssl-dev python3-venv pkg-config libusb-1.0-0; do
+    if ! dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -qx 'install ok installed'; then
+        missing+=("$package")
+    fi
+done
+if ((${#missing[@]})); then
+    time sudo apt-get update -qq
+    time sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}"
+fi
+
+echo 'Installing Rust 1.93.0 for the Sparkplug host'
+export PATH="$HOME/.cargo/bin:$PATH"
+if ! command -v rustup >/dev/null; then
+    curl --compressed -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain none --no-modify-path
+fi
+time rustup default 1.93.0
+host=../repos/rust_sparkplug_host/Cargo.toml
+if [[ -f $host ]]; then
+    time cargo fetch --locked --manifest-path "$host" --target x86_64-unknown-linux-gnu
+fi
+
+echo 'Installing ESP-IDF v6.0 for ESP32'
+idf="$HOME/.espressif/frameworks/esp-idf-v6.0"
+if [[ ! -d $idf/.git ]]; then
+    time git clone --depth 1 --branch v6.0 https://github.com/espressif/esp-idf.git "$idf"
+fi
+time git -C "$idf" submodule update --init --recursive --depth 1 --jobs 8
+time "$idf/install.sh" esp32
+
+# Non-login agent shells skip .bash_profile.
+mkdir -p "$HOME/.local/bin"
+for tool in "$HOME"/.cargo/bin/*; do
+    if [[ ! -e $HOME/.local/bin/${tool##*/} ]]; then
+        ln -s "$tool" "$HOME/.local/bin/"
+    fi
+done
+cat > "$HOME/.local/bin/idf.py" <<'EOF'
+#!/usr/bin/env bash
+set -e
+idf="$HOME/.espressif/frameworks/esp-idf-v6.0"
+exports=$(python3 "$idf/tools/activate.py" --quiet --export --shell bash)
+eval "$exports" >/dev/null
+exec "$idf/tools/idf.py" "$@"
+EOF
+chmod +x "$HOME/.local/bin/idf.py"
