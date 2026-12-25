@@ -319,6 +319,12 @@ static esp_err_t app_request_rebirth(void *ctx)
     return sparkplug_session_request_rebirth();
 }
 
+static esp_err_t app_request_restart(void *ctx)
+{
+    (void)ctx;
+    return sparkplug_session_request_restart();
+}
+
 static esp_err_t app_set_disconnect_sim_enabled(bool enabled, void *ctx)
 {
     (void)ctx;
@@ -359,6 +365,7 @@ static void app_initialize_console(void)
         .get_sparkplug_status = app_get_sparkplug_status,
         .request_publish = app_request_publish,
         .request_rebirth = app_request_rebirth,
+        .request_restart = app_request_restart,
         .set_disconnect_sim_enabled = app_set_disconnect_sim_enabled,
     };
 

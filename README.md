@@ -66,7 +66,7 @@ The status LED is driven from the connection state:
 The node publishes these Sparkplug metrics:
 
 - `bdSeq`
-- `Node Control/Rebirth` with alias `1`
+- `Node Control/Rebirth` by name, without an alias
 - `temperature_c` with alias `2`
 - `synthetic_sinewave` with alias `3`
 
@@ -92,10 +92,17 @@ Implemented message types:
 
 When `.sparkplug.primary_host_id` is set to a non-`NULL` string, the edge node subscribes to the `STATE/<primary_host_id>` topic after connecting to the MQTT broker and gates its `NBIRTH` until the Primary Host publishes a `STATE` message with `{"online":true, "timestamp":...}`. Per the Sparkplug 3.0 specification:
 
-- the node validates the `online` boolean and `timestamp` fields in each `STATE` payload
-- stale `STATE` messages (timestamp less than the previously received value) are ignored
-- when the Primary Host goes offline (valid `STATE` with `online` set to `false`), the node publishes `NDEATH`, disconnects, and reconnects to wait for the host again
-- when `primary_host_id` is `NULL` (the default), the node publishes `NBIRTH` immediately after subscribing to `NCMD`, preserving the original behavior
+- The node waits for QoS 1 grants on `NCMD` and the configured `STATE` topic before `NBIRTH`.
+- The node validates the `online` Boolean and integer `timestamp`. It ignores older timestamps across reconnects.
+- A valid offline `STATE` triggers `NDEATH` and a reconnect, even before the first online message.
+- Set `primary_host_id` to `NULL` to require only the `NCMD` grant.
+
+The node assembles fragmented control messages up to 4096 bytes. A full MQTT event queue triggers a new session.
+The `restart` command sends `NDEATH` before shutdown. If publication fails, the node leaves the broker Will active.
+
+The firmware tracks completed MQTT CONNECT writes to advance `bdSeq`, even when the broker sends no CONNACK.
+The console restart preserves the next number for the same node. A cold boot starts at zero.
+ESP-MQTT does not expose this event. The linker wraps `esp_transport_write` to observe the selected transport and protect the Will during shutdown.
 
 ## Disconnect Simulation
 
@@ -260,7 +267,7 @@ GitHub Actions runs the build on both:
 - `ubuntu-latest`
 - `macos-latest`
 
-The workflow installs `ESP-IDF v6.0`, runs the repo bootstrap script, and then runs the repo build wrapper so local and CI build paths stay aligned.
+The workflow runs `./scripts/test.sh` with the host C compiler. It then installs ESP-IDF v6.0 and runs the bootstrap and firmware build scripts.
 
 ## Validation Status
 

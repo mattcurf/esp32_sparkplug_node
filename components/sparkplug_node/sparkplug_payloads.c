@@ -131,6 +131,8 @@ esp_err_t sparkplug_node_encode_nbirth(
     const sparkplug_node_metric_descriptor_t metrics[] = {
         {
             .name = SPARKPLUG_NODE_METRIC_NAME_BDSEQ,
+            .has_timestamp = true,
+            .timestamp_ms = payload != NULL ? payload->timestamp_ms : 0U,
             .has_datatype = true,
             .datatype = org_eclipse_tahu_protobuf_DataType_Int64,
             .value_type = SPARKPLUG_NODE_VALUE_INT64,
@@ -138,7 +140,8 @@ esp_err_t sparkplug_node_encode_nbirth(
         },
         {
             .name = SPARKPLUG_NODE_METRIC_NAME_NODE_CONTROL_REBIRTH,
-            .alias = SPARKPLUG_NODE_METRIC_ALIAS_NODE_CONTROL_REBIRTH,
+            .has_timestamp = true,
+            .timestamp_ms = payload != NULL ? payload->timestamp_ms : 0U,
             .has_datatype = true,
             .datatype = org_eclipse_tahu_protobuf_DataType_Boolean,
             .value_type = SPARKPLUG_NODE_VALUE_BOOL,
@@ -191,13 +194,23 @@ esp_err_t sparkplug_node_encode_ndata(
     size_t buffer_size,
     size_t *encoded_size)
 {
+    return sparkplug_node_encode_sample(payload, payload ? payload->timestamp_ms : 0, buffer, buffer_size, encoded_size);
+}
+
+esp_err_t sparkplug_node_encode_sample(
+    const sparkplug_node_data_payload_t *payload,
+    uint64_t sample_time_ms,
+    uint8_t *buffer,
+    size_t buffer_size,
+    size_t *encoded_size)
+{
     org_eclipse_tahu_protobuf_Payload message = org_eclipse_tahu_protobuf_Payload_init_zero;
     const sparkplug_node_metric_descriptor_t metrics[] = {
         {
             .has_alias = true,
             .alias = SPARKPLUG_NODE_METRIC_ALIAS_TEMPERATURE_C,
             .has_timestamp = true,
-            .timestamp_ms = payload != NULL ? payload->timestamp_ms : 0U,
+            .timestamp_ms = sample_time_ms,
             .value_type = SPARKPLUG_NODE_VALUE_FLOAT,
             .value.float_value = payload != NULL ? payload->temperature_c : 0.0f,
         },

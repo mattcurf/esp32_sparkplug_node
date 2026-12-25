@@ -102,6 +102,8 @@ typedef struct {
     void *rebirth_ctx;
     app_console_set_enabled_fn set_disconnect_sim_enabled;
     void *disconnect_sim_ctx;
+    app_console_action_fn request_restart;
+    void *restart_ctx;
 } app_console_providers_t;
 
 /*

@@ -6,16 +6,20 @@
 #include "sparkplug_session.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "app_config.h"
+#include "esp_attr.h"
 #include "esp_check.h"
 #include "esp_event.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "mqtt_client.h"
-#include "sparkplug_node.h"
+#include "sparkplug_control.h"
+#include "sparkplug_node_internal.h"
 #include "time_sync.h"
 #include "wifi_manager.h"
 #include "freertos/FreeRTOS.h"
@@ -38,6 +42,7 @@
 typedef enum {
     SPARKPLUG_SESSION_CMD_START = 0,
     SPARKPLUG_SESSION_CMD_STOP,
+    SPARKPLUG_SESSION_CMD_RESTART,
     SPARKPLUG_SESSION_CMD_SENSOR_SAMPLE,
     SPARKPLUG_SESSION_CMD_FORCE_PUBLISH,
     SPARKPLUG_SESSION_CMD_FORCE_REBIRTH,
@@ -46,12 +51,14 @@ typedef enum {
     SPARKPLUG_SESSION_CMD_MQTT_SUBSCRIBED,
     SPARKPLUG_SESSION_CMD_MQTT_REBIRTH_REQUEST,
     SPARKPLUG_SESSION_CMD_SET_DISCONNECT_SIM_ENABLED,
-    SPARKPLUG_SESSION_CMD_PRIMARY_HOST_ONLINE,
-    SPARKPLUG_SESSION_CMD_PRIMARY_HOST_OFFLINE,
+    SPARKPLUG_SESSION_CMD_PRIMARY_HOST_STATE,
 } sparkplug_session_cmd_type_t;
 
 typedef struct {
     sparkplug_session_cmd_type_t type;
+    uint32_t generation;
+    int msg_id;
+    sparkplug_host_state_t host;
     sensor_tmp36_reading_t reading;
     int64_t sample_time_ms;
     bool enabled;
@@ -61,6 +68,9 @@ typedef struct {
     QueueHandle_t queue;
     TaskHandle_t task;
     esp_mqtt_client_handle_t client;
+    uint32_t generation;
+    atomic_bool overflow;
+    sparkplug_control_t control;
     sparkplug_session_status_callback_t status_callback;
     void *status_callback_ctx;
     bool initialized;
@@ -76,7 +86,7 @@ typedef struct {
     bool has_last_published_temperature;
     bool disconnect_sim_enabled;
     bool disconnect_sim_active;
-    bool bdseq_initialized;
+    uint8_t next_bdseq;
     bool primary_host_configured;
     bool primary_host_online;
     bool state_subscribed;
@@ -106,6 +116,33 @@ typedef struct {
 static const char *TAG = "sparkplug_session";
 static sparkplug_session_state_t s_state;
 static portMUX_TYPE s_status_lock = portMUX_INITIALIZER_UNLOCKED;
+
+// Carry the next number through a console restart without writing flash on every reconnect.
+static RTC_NOINIT_ATTR struct {
+    char topic[SPARKPLUG_SESSION_TOPIC_MAX_LEN];
+    uint8_t next_bdseq;
+} s_restart;
+
+// ESP-MQTT reports neither CONNECT completion nor a missing CONNACK after a successful write.
+// Only the MQTT task arms the first write. Only the session task can suppress a clean stop.
+static _Thread_local esp_transport_handle_t awaiting_connect;
+static _Thread_local bool preserve_will;
+static atomic_bool connect_sent;
+
+int __real_esp_transport_write(esp_transport_handle_t transport, const char *data, int len, int timeout);
+
+int __wrap_esp_transport_write(esp_transport_handle_t transport, const char *data, int len, int timeout)
+{
+    if (preserve_will && len == 2 && (uint8_t)data[0] == 0xe0 && data[1] == 0) {
+        return -1;
+    }
+    int written = __real_esp_transport_write(transport, data, len, timeout);
+    if (transport == awaiting_connect && written == len && len > 0) {
+        connect_sent = true;
+        awaiting_connect = NULL;
+    }
+    return written;
+}
 
 extern const uint8_t mqtt_broker_ca_chain_cert_pem_start[] asm("_binary_ca_chain_cert_pem_start");
 
@@ -350,7 +387,7 @@ static esp_err_t sparkplug_session_publish_birth(void)
 
 static esp_err_t sparkplug_session_publish_data(void)
 {
-    const int64_t publish_time_ms = s_state.last_sample_ms > 0 ? s_state.last_sample_ms : time_sync_now_ms();
+    const int64_t publish_time_ms = time_sync_now_ms();
     sparkplug_node_data_payload_t payload = {
         .timestamp_ms = (uint64_t)publish_time_ms,
         .seq = (uint64_t)((uint8_t)(s_state.seq + 1U)),
@@ -359,7 +396,8 @@ static esp_err_t sparkplug_session_publish_data(void)
     };
     uint8_t buffer[SPARKPLUG_SESSION_PAYLOAD_MAX_LEN] = {0};
     size_t encoded_size = 0;
-    esp_err_t err = sparkplug_node_encode_ndata(&payload, buffer, sizeof(buffer), &encoded_size);
+    const int64_t sample_ms = s_state.last_sample_ms > 0 ? s_state.last_sample_ms : publish_time_ms;
+    esp_err_t err = sparkplug_node_encode_sample(&payload, sample_ms, buffer, sizeof(buffer), &encoded_size);
     if (err != ESP_OK) {
         return err;
     }
@@ -473,15 +511,31 @@ static esp_err_t sparkplug_session_prepare_will_payload(uint64_t bdseq)
                                         &s_state.will_payload_len);
 }
 
-static void sparkplug_session_destroy_client(void)
+static void sparkplug_session_close(bool intentional)
 {
     if (s_state.client == NULL) {
         return;
     }
 
+    preserve_will = true;
+    if (intentional && s_state.mqtt_connected) {
+        preserve_will = false;
+        if (sparkplug_session_publish_death() != ESP_OK) {
+            ESP_LOGW(TAG, "NDEATH failed, keeping the broker Will active");
+            preserve_will = true;
+        }
+    }
     (void)esp_mqtt_client_stop(s_state.client);
+    preserve_will = false;
     esp_mqtt_client_destroy(s_state.client);
+    if (atomic_exchange(&connect_sent, false)) {
+        s_state.next_bdseq++;
+    }
+    s_state.generation++;
+    s_state.overflow = false;
+    s_state.control.kind = CONTROL_NONE;
     s_state.client = NULL;
+    s_state.primary_host_online = false;
     s_state.mqtt_configured = false;
     s_state.mqtt_started = false;
     s_state.mqtt_connected = false;
@@ -489,6 +543,7 @@ static void sparkplug_session_destroy_client(void)
     s_state.state_subscribed = false;
     s_state.birth_complete = false;
     s_state.session_active = false;
+    sparkplug_session_schedule_reconnect_attempt(1000);
     sparkplug_session_refresh_status();
 }
 
@@ -588,7 +643,6 @@ static esp_err_t sparkplug_session_start_client(void)
 {
     esp_mqtt_client_config_t mqtt_config = {0};
     const char *broker_uri = app_config_get()->sparkplug.broker_uri;
-    const uint64_t next_bdseq = s_state.bdseq_initialized ? (uint64_t)((uint8_t)(s_state.bdseq + 1U)) : 0U;
     const bool uses_tls = broker_uri != NULL
                           && (strncmp(broker_uri, MQTT_OVER_SSL_SCHEME "://", strlen(MQTT_OVER_SSL_SCHEME "://")) == 0
                               || strncmp(broker_uri, MQTT_OVER_WSS_SCHEME "://", strlen(MQTT_OVER_WSS_SCHEME "://")) == 0);
@@ -599,13 +653,12 @@ static esp_err_t sparkplug_session_start_client(void)
     s_state.state_subscribed = false;
     s_state.session_active = false;
     s_state.primary_host_online = false;
-    s_state.primary_host_last_timestamp = -1;
     s_state.ncmd_subscribe_msg_id = -1;
     s_state.state_subscribe_msg_id = -1;
     sparkplug_session_set_last_message("");
 
     ESP_RETURN_ON_ERROR(sparkplug_session_prepare_topics(), TAG, "failed to build Sparkplug topics");
-    ESP_RETURN_ON_ERROR(sparkplug_session_prepare_will_payload(next_bdseq), TAG, "failed to encode NDEATH will payload");
+    ESP_RETURN_ON_ERROR(sparkplug_session_prepare_will_payload(s_state.next_bdseq), TAG, "failed to encode NDEATH will payload");
 
     mqtt_config.broker.address.uri = broker_uri;
     if (uses_tls) {
@@ -628,16 +681,18 @@ static esp_err_t sparkplug_session_start_client(void)
         return ESP_FAIL;
     }
 
-    ESP_RETURN_ON_ERROR(esp_mqtt_client_register_event(s_state.client,
-                                                       ESP_EVENT_ANY_ID,
-                                                       sparkplug_session_mqtt_event_handler,
-                                                       NULL),
-                        TAG,
-                        "failed to register mqtt events");
-    ESP_RETURN_ON_ERROR(esp_mqtt_client_start(s_state.client), TAG, "failed to start mqtt client");
+    esp_err_t err = esp_mqtt_client_register_event(s_state.client, ESP_EVENT_ANY_ID,
+                                                   sparkplug_session_mqtt_event_handler, NULL);
+    if (err == ESP_OK) {
+        err = esp_mqtt_client_start(s_state.client);
+    }
+    if (err != ESP_OK) {
+        esp_mqtt_client_destroy(s_state.client);
+        s_state.client = NULL;
+        return err;
+    }
 
-    s_state.bdseq_initialized = true;
-    s_state.bdseq = next_bdseq;
+    s_state.bdseq = s_state.next_bdseq;
     s_state.mqtt_configured = true;
     s_state.mqtt_started = true;
     sparkplug_session_refresh_status();
@@ -647,7 +702,7 @@ static esp_err_t sparkplug_session_start_client(void)
 
 static bool sparkplug_session_primary_host_ready(void)
 {
-    return !s_state.primary_host_configured || s_state.primary_host_online;
+    return !s_state.primary_host_configured || (s_state.state_subscribed && s_state.primary_host_online);
 }
 
 static void sparkplug_session_maybe_publish_after_sample(bool force_publish)
@@ -684,6 +739,9 @@ static void sparkplug_session_handle_command(const sparkplug_session_cmd_t *cmd)
 {
     esp_err_t err;
 
+    if (cmd->generation && (cmd->generation != s_state.generation || !s_state.client)) {
+        return;
+    }
     switch (cmd->type) {
     case SPARKPLUG_SESSION_CMD_START:
         s_state.reconnect_enabled = true;
@@ -694,10 +752,12 @@ static void sparkplug_session_handle_command(const sparkplug_session_cmd_t *cmd)
             err = sparkplug_session_start_client();
             if (err != ESP_OK) {
                 ESP_LOGE(TAG, "failed to start MQTT session: %s", esp_err_to_name(err));
+                sparkplug_session_schedule_reconnect_attempt(1000);
             }
         }
         break;
     case SPARKPLUG_SESSION_CMD_STOP:
+    case SPARKPLUG_SESSION_CMD_RESTART:
         s_state.reconnect_enabled = false;
         s_state.reconnect_attempt_due_ms = 0;
         s_state.disconnect_sim_next_transition_ms = 0;
@@ -708,13 +768,12 @@ static void sparkplug_session_handle_command(const sparkplug_session_cmd_t *cmd)
             }
             s_state.disconnect_sim_active = false;
         }
-        if (s_state.mqtt_connected) {
-            err = sparkplug_session_publish_death();
-            if (err != ESP_OK) {
-                ESP_LOGE(TAG, "failed to publish NDEATH during stop: %s", esp_err_to_name(err));
-            }
+        sparkplug_session_close(true);
+        if (cmd->type == SPARKPLUG_SESSION_CMD_RESTART) {
+            memcpy(s_restart.topic, s_state.topic_ndeath, sizeof(s_restart.topic));
+            s_restart.next_bdseq = s_state.next_bdseq;
+            esp_restart();
         }
-        sparkplug_session_destroy_client();
         break;
     case SPARKPLUG_SESSION_CMD_SENSOR_SAMPLE:
         sparkplug_session_store_sample(&cmd->reading, cmd->sample_time_ms);
@@ -734,11 +793,12 @@ static void sparkplug_session_handle_command(const sparkplug_session_cmd_t *cmd)
         break;
     case SPARKPLUG_SESSION_CMD_MQTT_CONNECTED:
         s_state.mqtt_connected = true;
-        s_state.session_active = true;
         s_state.ncmd_subscribe_msg_id = esp_mqtt_client_subscribe(s_state.client, s_state.topic_ncmd, 1);
         sparkplug_session_refresh_status();
         if (s_state.ncmd_subscribe_msg_id < 0) {
             ESP_LOGE(TAG, "failed to subscribe to NCMD topic");
+            sparkplug_session_close(true);
+            break;
         } else {
             ESP_LOGI(TAG, "subscribed to %s msg_id=%d", s_state.topic_ncmd, s_state.ncmd_subscribe_msg_id);
         }
@@ -746,54 +806,44 @@ static void sparkplug_session_handle_command(const sparkplug_session_cmd_t *cmd)
             s_state.state_subscribe_msg_id = esp_mqtt_client_subscribe(s_state.client, s_state.topic_state, 1);
             if (s_state.state_subscribe_msg_id < 0) {
                 ESP_LOGE(TAG, "failed to subscribe to STATE topic");
+                sparkplug_session_close(true);
             } else {
                 ESP_LOGI(TAG, "subscribed to %s msg_id=%d", s_state.topic_state, s_state.state_subscribe_msg_id);
             }
         }
         break;
     case SPARKPLUG_SESSION_CMD_MQTT_SUBSCRIBED:
-        s_state.ncmd_subscribed = true;
-        if (s_state.primary_host_configured) {
+        if (cmd->msg_id <= 0 || (cmd->msg_id != s_state.ncmd_subscribe_msg_id &&
+                                 cmd->msg_id != s_state.state_subscribe_msg_id)) {
+            break;
+        }
+        if (!cmd->enabled) {
+            ESP_LOGE(TAG, "broker did not grant QoS 1 for subscription %d", cmd->msg_id);
+            sparkplug_session_close(true);
+            break;
+        }
+        if (cmd->msg_id == s_state.ncmd_subscribe_msg_id) {
+            s_state.ncmd_subscribed = true;
+        } else {
             s_state.state_subscribed = true;
         }
         sparkplug_session_refresh_status();
         sparkplug_session_maybe_publish_after_sample(false);
         break;
     case SPARKPLUG_SESSION_CMD_MQTT_DISCONNECTED:
-        s_state.mqtt_connected = false;
-        s_state.ncmd_subscribed = false;
-        s_state.state_subscribed = false;
-        s_state.primary_host_online = false;
-        s_state.birth_complete = false;
-        s_state.session_active = false;
         s_state.mqtt_reconnect_count++;
-        sparkplug_session_destroy_client();
-        if (s_state.reconnect_enabled) {
-            sparkplug_session_schedule_reconnect_attempt(1000);
+        sparkplug_session_close(false);
+        break;
+    case SPARKPLUG_SESSION_CMD_PRIMARY_HOST_STATE:
+        if (cmd->host.timestamp < s_state.primary_host_last_timestamp) {
+            break;
         }
-        break;
-    case SPARKPLUG_SESSION_CMD_PRIMARY_HOST_ONLINE:
-        s_state.primary_host_online = true;
-        ESP_LOGI(TAG, "primary host is ONLINE");
-        sparkplug_session_refresh_status();
-        sparkplug_session_maybe_publish_after_sample(false);
-        break;
-    case SPARKPLUG_SESSION_CMD_PRIMARY_HOST_OFFLINE:
+        s_state.primary_host_last_timestamp = cmd->host.timestamp;
+        s_state.primary_host_online = cmd->host.online;
         if (s_state.primary_host_online) {
-            ESP_LOGW(TAG, "primary host is OFFLINE, publishing NDEATH and disconnecting");
-            s_state.primary_host_online = false;
-            if (s_state.mqtt_connected) {
-                err = sparkplug_session_publish_death();
-                if (err != ESP_OK) {
-                    ESP_LOGE(TAG, "failed to publish NDEATH on primary host offline: %s", esp_err_to_name(err));
-                }
-            }
-            sparkplug_session_destroy_client();
-            if (s_state.reconnect_enabled) {
-                sparkplug_session_schedule_reconnect_attempt(1000);
-            }
+            sparkplug_session_maybe_publish_after_sample(false);
         } else {
-            ESP_LOGI(TAG, "primary host is not yet online, waiting for STATE online");
+            sparkplug_session_close(true);
         }
         break;
     default:
@@ -803,88 +853,6 @@ static void sparkplug_session_handle_command(const sparkplug_session_cmd_t *cmd)
     sparkplug_session_refresh_status();
 }
 
-static const char *sparkplug_session_find_json_key(const char *json, size_t json_len, const char *key)
-{
-    char pattern[64];
-    int n = snprintf(pattern, sizeof(pattern), "\"%s\"", key);
-    if (n < 0 || (size_t)n >= sizeof(pattern)) {
-        return NULL;
-    }
-    size_t pattern_len = (size_t)n;
-    if (pattern_len > json_len) {
-        return NULL;
-    }
-    const char *found = NULL;
-    for (size_t i = 0; i <= json_len - pattern_len; i++) {
-        if (memcmp(json + i, pattern, pattern_len) == 0) {
-            found = json + i;
-            break;
-        }
-    }
-    if (found == NULL) {
-        return NULL;
-    }
-    const char *after_key = found + pattern_len;
-    const char *end = json + json_len;
-    while (after_key < end && (*after_key == ' ' || *after_key == ':')) {
-        after_key++;
-    }
-    return after_key < end ? after_key : NULL;
-}
-
-static bool sparkplug_session_parse_state_message(const char *data,
-                                                   int data_len,
-                                                   sparkplug_session_cmd_type_t *out_cmd)
-{
-    const char *val;
-    bool online = false;
-    int64_t timestamp = 0;
-
-    if (data == NULL || data_len <= 0 || out_cmd == NULL) {
-        return false;
-    }
-
-    val = sparkplug_session_find_json_key(data, (size_t)data_len, "online");
-    if (val == NULL) {
-        ESP_LOGW(TAG, "STATE payload missing 'online' field");
-        return false;
-    }
-    if (strncmp(val, "true", 4) == 0) {
-        online = true;
-    } else if (strncmp(val, "false", 5) == 0) {
-        online = false;
-    } else {
-        ESP_LOGW(TAG, "STATE payload 'online' is not a boolean");
-        return false;
-    }
-
-    val = sparkplug_session_find_json_key(data, (size_t)data_len, "timestamp");
-    if (val == NULL) {
-        ESP_LOGW(TAG, "STATE payload missing 'timestamp' field");
-        return false;
-    }
-    {
-        char *endptr = NULL;
-        long long parsed = strtoll(val, &endptr, 10);
-        if (endptr == val) {
-            ESP_LOGW(TAG, "STATE payload 'timestamp' is not a number");
-            return false;
-        }
-        timestamp = (int64_t)parsed;
-    }
-
-    if (s_state.primary_host_last_timestamp >= 0 && timestamp < s_state.primary_host_last_timestamp) {
-        ESP_LOGW(TAG, "STATE timestamp %lld < previous %lld, ignoring stale message",
-                 (long long)timestamp, (long long)s_state.primary_host_last_timestamp);
-        return false;
-    }
-
-    s_state.primary_host_last_timestamp = timestamp;
-    *out_cmd = online ? SPARKPLUG_SESSION_CMD_PRIMARY_HOST_ONLINE
-                      : SPARKPLUG_SESSION_CMD_PRIMARY_HOST_OFFLINE;
-    return true;
-}
-
 static void sparkplug_session_task(void *arg)
 {
     sparkplug_session_cmd_t cmd = {0};
@@ -892,11 +860,14 @@ static void sparkplug_session_task(void *arg)
 
     while (true) {
         if (xQueueReceive(s_state.queue, &cmd, sparkplug_session_next_wait_ticks()) == pdTRUE) {
+            if (s_state.overflow) {
+                ESP_LOGW(TAG, "MQTT event queue overflow, resetting session");
+                sparkplug_session_close(true);
+            }
             sparkplug_session_handle_command(&cmd);
-        } else {
-            sparkplug_session_handle_reconnect_transition();
-            sparkplug_session_handle_disconnect_sim_transition();
         }
+        sparkplug_session_handle_reconnect_transition();
+        sparkplug_session_handle_disconnect_sim_transition();
     }
 }
 
@@ -906,12 +877,25 @@ static void sparkplug_session_mqtt_event_handler(void *handler_args,
                                                  void *event_data)
 {
     const esp_mqtt_event_handle_t event = event_data;
-    sparkplug_session_cmd_t cmd = {0};
+    sparkplug_session_cmd_t cmd = {.generation = s_state.generation};
     (void)handler_args;
     (void)base;
 
     switch ((esp_mqtt_event_id_t)event_id) {
+    case MQTT_EVENT_BEFORE_CONNECT: {
+        // WebSocket handshakes use the parent transport, not the MQTT transport.
+        char scheme[sizeof("mqtts")];
+        const char *uri = app_config_get()->sparkplug.broker_uri;
+        size_t len = strcspn(uri, ":");
+        if (len < sizeof(scheme)) {
+            memcpy(scheme, uri, len);
+            scheme[len] = '\0';
+            awaiting_connect = esp_mqtt_client_get_transport(event->client, scheme);
+        }
+        return;
+    }
     case MQTT_EVENT_CONNECTED:
+        connect_sent = true;
         cmd.type = SPARKPLUG_SESSION_CMD_MQTT_CONNECTED;
         break;
     case MQTT_EVENT_DISCONNECTED:
@@ -919,42 +903,47 @@ static void sparkplug_session_mqtt_event_handler(void *handler_args,
         break;
     case MQTT_EVENT_SUBSCRIBED:
         cmd.type = SPARKPLUG_SESSION_CMD_MQTT_SUBSCRIBED;
+        cmd.msg_id = event->msg_id;
+        cmd.enabled = event->data_len == 1 && event->data && event->data[0] == 1;
         break;
-    case MQTT_EVENT_DATA:
-        if (event == NULL || event->current_data_offset != 0
-            || event->data_len != event->total_data_len) {
+    case MQTT_EVENT_DATA: {
+        sparkplug_control_kind_t kind = CONTROL_NONE;
+        sparkplug_control_t *message = &s_state.control;
+        if (event->current_data_offset == 0 && event->topic) {
+            if (event->topic_len == strlen(s_state.topic_ncmd) &&
+                memcmp(event->topic, s_state.topic_ncmd, event->topic_len) == 0) {
+                kind = CONTROL_NCMD;
+            } else if (s_state.primary_host_configured && event->topic_len == strlen(s_state.topic_state) &&
+                       memcmp(event->topic, s_state.topic_state, event->topic_len) == 0) {
+                kind = CONTROL_STATE;
+            }
+        }
+        if (!sparkplug_append_fragment(message, kind, event->total_data_len, event->current_data_offset,
+                                       event->data, event->data_len)) {
             return;
         }
-        if (event->topic_len == (int)strlen(s_state.topic_ncmd)
-            && strncmp(event->topic, s_state.topic_ncmd, (size_t)event->topic_len) == 0) {
+        if (message->kind == CONTROL_NCMD) {
             sparkplug_node_ncmd_t decoded = {0};
-            if (sparkplug_node_decode_ncmd((const uint8_t *)event->data,
-                                           (size_t)event->data_len,
-                                           &decoded) == ESP_OK
-                && decoded.rebirth_requested) {
-                cmd.type = SPARKPLUG_SESSION_CMD_MQTT_REBIRTH_REQUEST;
-            } else {
+            if (sparkplug_node_decode_ncmd(message->data, message->used, &decoded) != ESP_OK ||
+                !decoded.rebirth_requested) {
                 return;
             }
-        } else if (s_state.primary_host_configured
-                   && event->topic_len == (int)strlen(s_state.topic_state)
-                   && strncmp(event->topic, s_state.topic_state, (size_t)event->topic_len) == 0) {
-            sparkplug_session_cmd_type_t state_cmd;
-            if (sparkplug_session_parse_state_message(event->data, event->data_len, &state_cmd)) {
-                cmd.type = state_cmd;
-            } else {
-                return;
-            }
+            cmd.type = SPARKPLUG_SESSION_CMD_MQTT_REBIRTH_REQUEST;
+        } else if (sparkplug_decode_state(message->data, message->used, &cmd.host)) {
+            cmd.type = SPARKPLUG_SESSION_CMD_PRIMARY_HOST_STATE;
         } else {
             return;
         }
         break;
+    }
     default:
         return;
     }
 
     if (!sparkplug_session_queue_command(&cmd, 0)) {
-        ESP_LOGW(TAG, "dropping MQTT event %ld because queue is full", (long)event_id);
+        // The worker may have drained the queue since the failed send. Wake it in that case.
+        s_state.overflow = true;
+        (void)sparkplug_session_queue_command(&cmd, 0);
     }
 }
 
@@ -964,6 +953,13 @@ esp_err_t sparkplug_session_init(void)
         return ESP_OK;
     }
 
+    ESP_RETURN_ON_ERROR(sparkplug_session_prepare_topics(), TAG, "failed to build Sparkplug topics");
+    if (esp_reset_reason() == ESP_RST_SW &&
+        strncmp(s_restart.topic, s_state.topic_ndeath, sizeof(s_restart.topic)) == 0) {
+        s_state.next_bdseq = s_restart.next_bdseq;
+    }
+    s_restart.topic[0] = '\0';
+    s_state.generation = 1;
     s_state.queue = xQueueCreate(SPARKPLUG_SESSION_QUEUE_LEN, sizeof(sparkplug_session_cmd_t));
     if (s_state.queue == NULL) {
         return ESP_ERR_NO_MEM;
@@ -985,7 +981,7 @@ esp_err_t sparkplug_session_init(void)
     memset(&s_state.status_snapshot, 0, sizeof(s_state.status_snapshot));
     sparkplug_session_set_last_message("");
     sparkplug_session_refresh_status();
-    return sparkplug_session_prepare_topics();
+    return ESP_OK;
 }
 
 esp_err_t sparkplug_session_start(void)
@@ -995,6 +991,12 @@ esp_err_t sparkplug_session_start(void)
     };
 
     ESP_RETURN_ON_ERROR(sparkplug_session_init(), TAG, "failed to initialize session");
+    return sparkplug_session_queue_command(&cmd, pdMS_TO_TICKS(100)) ? ESP_OK : ESP_ERR_TIMEOUT;
+}
+
+esp_err_t sparkplug_session_request_restart(void)
+{
+    sparkplug_session_cmd_t cmd = {.type = SPARKPLUG_SESSION_CMD_RESTART};
     return sparkplug_session_queue_command(&cmd, pdMS_TO_TICKS(100)) ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 

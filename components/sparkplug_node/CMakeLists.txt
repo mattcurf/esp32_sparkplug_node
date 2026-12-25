@@ -3,6 +3,7 @@ idf_component_register(
         "sparkplug_node.c"
         "sparkplug_payloads.c"
         "sparkplug_decode.c"
+        "sparkplug_control.c"
         "sparkplug_session.c"
         "vendor/eclipse_tahu/sparkplug_b.pb.c"
         "vendor/nanopb/pb_common.c"
@@ -18,3 +19,4 @@ idf_component_register(
 )
 
 target_compile_definitions(${COMPONENT_LIB} PRIVATE PB_FIELD_32BIT=1)
+target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_transport_write")

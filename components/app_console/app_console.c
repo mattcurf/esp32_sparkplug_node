@@ -488,9 +488,16 @@ static int cmd_restart(int argc, char **argv)
         return 1;
     }
 
-    printf("restart: rebooting device\n");
-    fflush(stdout);
-    esp_restart();
+    app_console_providers_t providers = {0};
+    app_console_snapshot_providers(&providers);
+    if (providers.request_restart == NULL) {
+        app_console_print_provider_unwired("restart");
+        return 1;
+    }
+    esp_err_t err = providers.request_restart(providers.restart_ctx);
+    if (err != ESP_OK) {
+        return app_console_report_provider_error("restart", err);
+    }
     return 0;
 }
 

@@ -48,6 +48,7 @@ typedef void (*sparkplug_session_status_callback_t)(const sparkplug_session_stat
 esp_err_t sparkplug_session_init(void);
 esp_err_t sparkplug_session_start(void);
 esp_err_t sparkplug_session_stop(void);
+esp_err_t sparkplug_session_request_restart(void);
 esp_err_t sparkplug_session_submit_temperature(const sensor_tmp36_reading_t *reading,
                                                int64_t sample_time_ms);
 esp_err_t sparkplug_session_request_publish(void);

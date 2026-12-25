@@ -11,6 +11,11 @@
 
 #include "pb.h"
 #include "sparkplug_b.pb.h"
+#include "sparkplug_node.h"
+
+esp_err_t sparkplug_node_encode_sample(const sparkplug_node_data_payload_t *payload,
+                                       uint64_t sample_time_ms, uint8_t *buffer,
+                                       size_t buffer_size, size_t *encoded_size);
 
 typedef enum {
     SPARKPLUG_NODE_VALUE_UINT64 = 0,
