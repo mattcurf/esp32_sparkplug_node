@@ -34,6 +34,7 @@ static void *esp_mqtt_client_init(const esp_mqtt_client_config_t *cfg);
 static int esp_mqtt_client_register_event(void *, int, handler_t, void *);
 static int esp_mqtt_client_start(void *);
 static int esp_mqtt_client_stop(void *);
+static int esp_mqtt5_client_set_disconnect_property(void *, const esp_mqtt5_disconnect_property_config_t *);
 static int esp_mqtt_client_publish(void *, const char *, const char *, int, int, int);
 static int esp_mqtt_client_subscribe(void *, const char *, int);
 const uint8_t cert[] asm("_binary_ca_chain_cert_pem_start") = {0};
@@ -41,6 +42,7 @@ const uint8_t cert[] asm("_binary_ca_chain_cert_pem_start") = {0};
 int __real_esp_transport_write(void *t, const char *d, int len, int timeout) { abort(); }
 
 static int port = 1883, keepalive;
+static uint8_t disconnect_reason;
 static int sequence_fd;
 // Save the next sequence before processing traffic. SIGKILL cannot run a shutdown hook.
 static void record_connect(void)
@@ -69,7 +71,7 @@ static void disconnected(struct mosquitto *m, void *u, int rc)
 static void connected(struct mosquitto *m, void *u, int rc)
 {
     record_connect();
-    fprintf(stderr, "CONNACK: %s\n", mosquitto_connack_string(rc));
+    fprintf(stderr, "CONNACK: %s\n", config.sparkplug.mqtt5 ? mosquitto_reason_string(rc) : mosquitto_connack_string(rc));
     if (rc)
         disconnected(m, u, MOSQ_ERR_CONN_REFUSED);
     else
@@ -105,6 +107,7 @@ static void *esp_mqtt_client_init(const esp_mqtt_client_config_t *cfg)
         return NULL;
     }
     keepalive = cfg->session.keepalive;
+    disconnect_reason = 0;
     lost = false;
     return m;
 }
@@ -129,11 +132,16 @@ static int esp_mqtt_client_start(void *m)
         record_connect();
     return ESP_OK;
 }
+static int esp_mqtt5_client_set_disconnect_property(void *m, const esp_mqtt5_disconnect_property_config_t *properties)
+{
+    disconnect_reason = properties->disconnect_reason;
+    return ESP_OK;
+}
 static int esp_mqtt_client_stop(void *m)
 {
     if (preserve_will)
         return ESP_OK; // destroy closes TCP without DISCONNECT
-    int rc = mosquitto_disconnect(m);
+    int rc = config.sparkplug.mqtt5 ? mosquitto_disconnect_v5(m, disconnect_reason, NULL) : mosquitto_disconnect(m);
     if (rc || mosquitto_want_write(m)) {
         fprintf(stderr, "DISCONNECT not flushed\n");
         return ESP_FAIL;
@@ -202,6 +210,11 @@ static int receive(void *cmd, TickType_t timeout)
 }
 int main(int argc, char **argv)
 {
+    bool mqtt5 = argc > 1 && !strcmp(argv[1], "--mqtt5");
+    if (mqtt5) {
+        argv++;
+        argc--;
+    }
     if (argc > 5)
         return 2;
     if (argc >= 2) {
@@ -214,6 +227,7 @@ int main(int argc, char **argv)
     char uri[64];
     snprintf(uri, sizeof(uri), "mqtt://127.0.0.1:%d", port);
     config.sparkplug = (app_config_sparkplug_t){.group_id = "home",
+                                                .mqtt5 = mqtt5,
                                                 .node_id = argc >= 3 ? argv[2] : "sensor",
                                                 .primary_host_id = argc == 5 ? argv[4] : NULL,
                                                 .broker_uri = uri,

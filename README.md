@@ -50,6 +50,8 @@ Before flashing real hardware, update the placeholder connection settings in [co
 - if your board uses a different LED pin or LED polarity, update `.status_led.gpio_num` and `.status_led.active_high`
 - to enable Primary Host Application wait, set `.sparkplug.primary_host_id` to the host application ID (for example `"scada_host"`); leave it as `NULL` to publish NBIRTH immediately without waiting for a host
 
+MQTT 3.1.1 is the default. To use MQTT 5, run `idf.py menuconfig`, enable **Component config → ESP-MQTT Configurations → Enable MQTT protocol 5.0** (`CONFIG_MQTT_PROTOCOL_5=y`), save and rebuild. This selects MQTT 5 for the node; the broker must support it. The node uses Clean Start with zero Session Expiry (the MQTT 5 default when omitted).
+
 Group, node and configured Primary Host IDs must be nonempty UTF-8 strings without `+`, `/` or `#`. The firmware rejects invalid IDs and topics longer than 63 bytes at session initialization. Ensure each `group_id/node_id` pair is unique across your MQTT infrastructure. The node cannot check deployment-wide uniqueness; verify generated IDs and avoid cloning a provisioned NVS partition onto other boards.
 
 For TLS brokers, point `.sparkplug.broker_uri` at an `mqtts://` endpoint such as `mqtts://broker-host-or-ip:8883` and replace the embedded CA chain in [components/sparkplug_node/certs/ca-chain.cert.pem](components/sparkplug_node/certs/ca-chain.cert.pem) with the PEM chain that signs your broker certificate.
@@ -112,9 +114,11 @@ For firmware, set both `.device_id = "dev"` and `.complex_metrics = true` in the
 
 ## Linux TCK runner
 
-Install `libmosquitto-dev` on Linux. Run `tests/tck/build.sh` from the repository root. Start the Eclipse Sparkplug 3.0.0 TCK broker on the same machine.
+Install `libmosquitto-dev` (1.6 or newer) on Linux. Run `tests/tck/build.sh` from the repository root. To check both protocol versions with a loopback peer and no TCK, run `python3 tests/tck/test_mqtt.py`. For TCK runs, start the Eclipse Sparkplug 3.0.0 TCK broker on the same machine.
 
 Run `build/tck/linux-node 1883 lab dev host-1` for the primary host test. Use group `home`, node `lab`, device `dev` and host `host-1` in the TCK console. Omit `host-1` for the receive command test, which runs without a primary host. Omit both trailing IDs for a node without a device or primary host.
+
+The runner defaults to MQTT 3.1.1 independently of the firmware configuration. Put `--mqtt5` before the port to use MQTT 5, for example `build/tck/linux-node --mqtt5 1883 lab dev host-1`.
 
 Use Ctrl+C for a deliberate shutdown. Keep the same working directory across runs. The runner stores the next `bdSeq` in `.bdseq-<port>-<node>` and locks that file during each run.
 
@@ -130,7 +134,7 @@ When `.sparkplug.primary_host_id` is set to a non-`NULL` string, the edge node s
 - Set `primary_host_id` to `NULL` to require only the `NCMD` grant.
 
 The node assembles fragmented control messages up to 4096 bytes. A full MQTT event queue triggers a new session.
-The `restart` command sends `NDEATH` before shutdown. If publication fails, the node leaves the broker Will active.
+On deliberate shutdown (including `restart`), the node publishes `NDEATH` before DISCONNECT. MQTT 5 also requires Disconnect with Will Message (reason `0x04`). Subscribers can receive a second `NDEATH` with the same `bdSeq` from the broker. If the explicit publish or reason setup fails, the node leaves the broker Will active.
 
 The firmware tracks completed MQTT CONNECT writes to advance `bdSeq`, even when the broker sends no CONNACK.
 The console restart preserves the next number for the same node. A cold boot starts at zero.

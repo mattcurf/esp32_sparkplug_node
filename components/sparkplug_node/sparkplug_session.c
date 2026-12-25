@@ -142,7 +142,8 @@ int __real_esp_transport_write(esp_transport_handle_t transport, const char *dat
 
 int __wrap_esp_transport_write(esp_transport_handle_t transport, const char *data, int len, int timeout)
 {
-    if (preserve_will && len == 2 && (uint8_t)data[0] == 0xe0 && data[1] == 0) {
+    // ESP-MQTT stop sends a two-byte v3 DISCONNECT or a v5 packet with a reason and properties.
+    if (preserve_will && len >= 2 && (uint8_t)data[0] == 0xe0) {
         return -1;
     }
     int written = __real_esp_transport_write(transport, data, len, timeout);
@@ -482,6 +483,13 @@ static esp_err_t sparkplug_session_publish_death(void)
     sparkplug_session_set_last_message("NDEATH");
     sparkplug_session_refresh_status();
     ESP_LOGI(TAG, "published explicit NDEATH bdSeq=%llu", (unsigned long long)s_state.bdseq);
+#ifdef CONFIG_MQTT_PROTOCOL_5
+    if (app_config_get()->sparkplug.mqtt5) {
+        // Sparkplug requires both the explicit death and Disconnect with Will Message.
+        const esp_mqtt5_disconnect_property_config_t properties = {.disconnect_reason = 0x04};
+        return esp_mqtt5_client_set_disconnect_property(s_state.client, &properties);
+    }
+#endif
     return ESP_OK;
 }
 
@@ -573,7 +581,7 @@ static void sparkplug_session_close(bool intentional)
     if (intentional && s_state.mqtt_connected) {
         preserve_will = false;
         if (sparkplug_session_publish_death() != ESP_OK) {
-            ESP_LOGW(TAG, "NDEATH failed, keeping the broker Will active");
+            ESP_LOGW(TAG, "shutdown failed, keeping the broker Will active");
             preserve_will = true;
         }
     }
@@ -720,7 +728,8 @@ static esp_err_t sparkplug_session_start_client(void)
     }
     mqtt_config.credentials.username = app_config_get()->sparkplug.username;
     mqtt_config.credentials.authentication.password = app_config_get()->sparkplug.password;
-    mqtt_config.session.protocol_ver = MQTT_PROTOCOL_V_3_1_1;
+    mqtt_config.session.protocol_ver = app_config_get()->sparkplug.mqtt5 ? MQTT_PROTOCOL_V_5 : MQTT_PROTOCOL_V_3_1_1;
+    // Clean Start in v5. An omitted Session Expiry Interval defaults to zero.
     mqtt_config.session.disable_clean_session = false;
     mqtt_config.session.keepalive = 60;
     mqtt_config.session.last_will.topic = s_state.topic_ndeath;

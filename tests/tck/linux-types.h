@@ -37,6 +37,11 @@ typedef unsigned TickType_t, portMUX_TYPE;
 #define MQTT_OVER_SSL_SCHEME "mqtts"
 #define MQTT_OVER_WSS_SCHEME "wss"
 #define MQTT_PROTOCOL_V_3_1_1 4
+#define CONFIG_MQTT_PROTOCOL_5 1
+#define MQTT_PROTOCOL_V_5 5
+typedef struct {
+    uint8_t disconnect_reason;
+} esp_mqtt5_disconnect_property_config_t;
 typedef enum {
     MQTT_EVENT_CONNECTED,
     MQTT_EVENT_BEFORE_CONNECT,

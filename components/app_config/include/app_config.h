@@ -22,6 +22,7 @@ typedef struct {
 
 typedef struct {
     const char *broker_uri;
+    bool mqtt5;
     const char *username;
     const char *password;
     const char *group_id;

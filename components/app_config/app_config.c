@@ -29,6 +29,9 @@ static app_config_t s_app_config = {
     },
     .sparkplug = {
         .broker_uri = "mqtt://broker.example.com:1883",
+#ifdef CONFIG_MQTT_PROTOCOL_5
+        .mqtt5 = true,
+#endif
         .username = NULL,
         .password = NULL,
         .group_id = "home",
