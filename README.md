@@ -37,7 +37,7 @@ The original project code in this repository is licensed under Apache 2.0. This 
 - MQTT status LED default: `GPIO2`, active-high
 - Broker default: `mqtt://broker.example.com:1883`
 - Sparkplug group ID: `home`
-- Sparkplug node ID: `sensor`
+- Sparkplug node ID: generated as `node-xxxxxxxx` on first boot and stored in NVS unless configured explicitly
 - Publish unit: `Celsius`
 
 ## Local Configuration
@@ -50,6 +50,8 @@ Before flashing real hardware, update the placeholder connection settings in [co
 - if your broker does not require authentication, leave `.sparkplug.username` and `.sparkplug.password` as `NULL`
 - if your board uses a different LED pin or LED polarity, update `.status_led.gpio_num` and `.status_led.active_high`
 - to enable Primary Host Application wait, set `.sparkplug.primary_host_id` to the host application ID (for example `"scada_host"`); leave it as `NULL` to publish NBIRTH immediately without waiting for a host
+
+Group, node and configured Primary Host IDs must be nonempty UTF-8 strings without `+`, `/` or `#`. The firmware rejects invalid IDs and topics longer than 63 bytes at session initialization. Ensure each `group_id/node_id` pair is unique across your MQTT infrastructure. The node cannot check deployment-wide uniqueness; verify generated IDs and avoid cloning a provisioned NVS partition onto other boards.
 
 For TLS brokers, point `.sparkplug.broker_uri` at an `mqtts://` endpoint such as `mqtts://broker-host-or-ip:8883` and replace the embedded CA chain in [components/sparkplug_node/certs/ca-chain.cert.pem](components/sparkplug_node/certs/ca-chain.cert.pem) with the PEM chain that signs your broker certificate.
 
@@ -70,27 +72,29 @@ The node publishes these Sparkplug metrics:
 - `temperature_c` with alias `2`
 - `synthetic_sinewave` with alias `3`
 
-`synthetic_sinewave` is a generated float in the range `0..100`. It is sampled and published once per second using a 20-second sine period, so normal steady-state `NDATA` traffic occurs at `1 Hz`.
+`NBIRTH` establishes the current values. Each subsequent sample reports only changes in `NDATA`. Temperature must change by at least `.temperature.publish_deadband_c` (default `0.2 °C`) from its last published value. The `0..100` synthetic sine wave has a 20-second period and normally changes every second, so a steady temperature produces sine-only messages. If neither metric qualifies, the node sends nothing. The console `publish` command explicitly sends both values in an active session.
+
+The default `.temperature.max_publish_interval_ms` of zero disables periodic refresh. A nonzero interval forces both values on the first sample after that much time without a publication.
 
 ## Sparkplug Topics
-The firmware uses these exact node-level topics:
+With the default group, the firmware uses these topics:
 
-- `spBv1.0/home/NBIRTH/sensor`
-- `spBv1.0/home/NDATA/sensor`
-- `spBv1.0/home/NDEATH/sensor`
-- subscribes to `spBv1.0/home/NCMD/sensor`
-- subscribes to `STATE/<primary_host_id>` when a Primary Host is configured
+- `spBv1.0/home/NBIRTH/<node_id>`
+- `spBv1.0/home/NDATA/<node_id>`
+- `spBv1.0/home/NDEATH/<node_id>`
+- subscribes to `spBv1.0/home/NCMD/<node_id>`
+- subscribes to `spBv1.0/STATE/<primary_host_id>` when a Primary Host is configured
 
 Implemented message types:
 
 - `NBIRTH`
 - `NDATA`
 - `NDEATH`
-- `NCMD` rebirth decode
+- `NCMD` rebirth requires the exact name `Node Control/Rebirth`, no alias and a Boolean value of `true`. Omit the datatype or specify `Boolean`. Null, historical and conflicting rebirth commands are ignored.
 
 ## Primary Host Application (PHID)
 
-When `.sparkplug.primary_host_id` is set to a non-`NULL` string, the edge node subscribes to the `STATE/<primary_host_id>` topic after connecting to the MQTT broker and gates its `NBIRTH` until the Primary Host publishes a `STATE` message with `{"online":true, "timestamp":...}`. Per the Sparkplug 3.0 specification:
+When `.sparkplug.primary_host_id` is set to a non-`NULL` string, the edge node subscribes to the `spBv1.0/STATE/<primary_host_id>` topic after connecting to the MQTT broker and gates its `NBIRTH` until the Primary Host publishes a `STATE` message with `{"online":true, "timestamp":...}`. Per the Sparkplug 3.0 specification:
 
 - The node waits for QoS 1 grants on `NCMD` and the configured `STATE` topic before `NBIRTH`.
 - The node validates the `online` Boolean and integer `timestamp`. It ignores older timestamps across reconnects.

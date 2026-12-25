@@ -34,7 +34,7 @@ typedef struct {
     const char *metric_rebirth_name;
     const char *metric_temperature_name;
     const char *metric_synthetic_name;
-    uint16_t metric_rebirth_alias;
+    uint16_t metric_rebirth_alias; // Reserved. Rebirth commands require the metric name.
     uint16_t metric_temperature_alias;
     uint16_t metric_synthetic_alias;
     const char *primary_host_id;

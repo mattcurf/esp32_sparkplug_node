@@ -83,7 +83,6 @@ typedef struct {
     bool birth_complete;
     bool rebirth_pending;
     bool has_temperature;
-    bool has_last_published_temperature;
     bool disconnect_sim_enabled;
     bool disconnect_sim_active;
     uint8_t next_bdseq;
@@ -96,6 +95,7 @@ typedef struct {
     uint8_t seq;
     float last_temperature_c;
     float last_published_temperature_c;
+    float last_published_sinewave;
     int64_t last_sample_ms;
     int64_t last_publish_ms;
     int64_t reconnect_attempt_due_ms;
@@ -299,34 +299,6 @@ static void sparkplug_session_store_sample(const sensor_tmp36_reading_t *reading
     sparkplug_session_refresh_status();
 }
 
-static bool sparkplug_session_should_publish(bool force)
-{
-    const app_config_temperature_t *temperature_config = &app_config_get()->temperature;
-    int64_t now_ms = time_sync_now_ms();
-
-    if (!s_state.birth_complete || !s_state.mqtt_connected || !s_state.ncmd_subscribed || !s_state.has_temperature) {
-        return false;
-    }
-    if (force) {
-        return true;
-    }
-    if (s_state.last_sample_ms > s_state.last_publish_ms) {
-        return true;
-    }
-    if (!s_state.has_last_published_temperature) {
-        return true;
-    }
-    if (fabsf(s_state.last_temperature_c - s_state.last_published_temperature_c)
-        >= temperature_config->publish_deadband_c) {
-        return true;
-    }
-    if ((now_ms - s_state.last_publish_ms) >= (int64_t)temperature_config->max_publish_interval_ms) {
-        return true;
-    }
-
-    return false;
-}
-
 static esp_err_t sparkplug_session_publish_bytes(const char *topic,
                                                  const uint8_t *payload,
                                                  size_t payload_len)
@@ -373,8 +345,8 @@ static esp_err_t sparkplug_session_publish_birth(void)
     s_state.session_active = true;
     s_state.seq = 0U;
     s_state.last_publish_ms = (int64_t)payload.timestamp_ms;
-    s_state.last_published_temperature_c = s_state.last_temperature_c;
-    s_state.has_last_published_temperature = true;
+    s_state.last_published_temperature_c = payload.temperature_c;
+    s_state.last_published_sinewave = payload.synthetic_sinewave;
     sparkplug_session_set_last_message("NBIRTH");
     sparkplug_session_refresh_status();
     ESP_LOGI(TAG,
@@ -385,7 +357,7 @@ static esp_err_t sparkplug_session_publish_birth(void)
     return ESP_OK;
 }
 
-static esp_err_t sparkplug_session_publish_data(void)
+static esp_err_t sparkplug_session_publish_data(bool force)
 {
     const int64_t publish_time_ms = time_sync_now_ms();
     sparkplug_node_data_payload_t payload = {
@@ -394,10 +366,19 @@ static esp_err_t sparkplug_session_publish_data(void)
         .temperature_c = s_state.last_temperature_c,
         .synthetic_sinewave = sparkplug_session_synthetic_sinewave_at_ms(publish_time_ms),
     };
+    const app_config_temperature_t *temperature = &app_config_get()->temperature;
+    const bool refresh = temperature->max_publish_interval_ms != 0 &&
+                         publish_time_ms - s_state.last_publish_ms >= temperature->max_publish_interval_ms;
+    const sparkplug_data_fields_t fields = sparkplug_node_changed_fields(
+        &payload, s_state.last_published_temperature_c, s_state.last_published_sinewave,
+        temperature->publish_deadband_c, force || refresh);
+    if (!fields) {
+        return ESP_OK;
+    }
     uint8_t buffer[SPARKPLUG_SESSION_PAYLOAD_MAX_LEN] = {0};
     size_t encoded_size = 0;
     const int64_t sample_ms = s_state.last_sample_ms > 0 ? s_state.last_sample_ms : publish_time_ms;
-    esp_err_t err = sparkplug_node_encode_sample(&payload, sample_ms, buffer, sizeof(buffer), &encoded_size);
+    esp_err_t err = sparkplug_node_encode_sample(&payload, fields, sample_ms, buffer, sizeof(buffer), &encoded_size);
     if (err != ESP_OK) {
         return err;
     }
@@ -409,15 +390,16 @@ static esp_err_t sparkplug_session_publish_data(void)
 
     s_state.seq = (uint8_t)payload.seq;
     s_state.last_publish_ms = (int64_t)payload.timestamp_ms;
-    s_state.last_published_temperature_c = s_state.last_temperature_c;
-    s_state.has_last_published_temperature = true;
+    if (fields & DATA_TEMPERATURE) {
+        s_state.last_published_temperature_c = payload.temperature_c;
+    }
+    if (fields & DATA_SINEWAVE) {
+        s_state.last_published_sinewave = payload.synthetic_sinewave;
+    }
     sparkplug_session_set_last_message("NDATA");
     sparkplug_session_refresh_status();
-    ESP_LOGI(TAG,
-             "published NDATA seq=%u temperature=%.2fC synthetic=%.2f",
-             s_state.seq,
-             (double)s_state.last_temperature_c,
-             (double)payload.synthetic_sinewave);
+    ESP_LOGI(TAG, "published NDATA seq=%u%s%s", s_state.seq,
+             fields & DATA_TEMPERATURE ? " temperature" : "", fields & DATA_SINEWAVE ? " synthetic" : "");
     return ESP_OK;
 }
 
@@ -705,30 +687,21 @@ static bool sparkplug_session_primary_host_ready(void)
     return !s_state.primary_host_configured || (s_state.state_subscribed && s_state.primary_host_online);
 }
 
-static void sparkplug_session_maybe_publish_after_sample(bool force_publish)
+static void sparkplug_session_maybe_publish(sparkplug_session_cmd_type_t trigger)
 {
     esp_err_t err;
 
-    if (!s_state.birth_complete && s_state.mqtt_connected && s_state.ncmd_subscribed
-        && s_state.has_temperature && sparkplug_session_primary_host_ready()) {
+    if (!s_state.mqtt_connected || !s_state.ncmd_subscribed || !s_state.has_temperature
+        || !sparkplug_session_primary_host_ready()) {
+        return;
+    }
+    if (!s_state.birth_complete || s_state.rebirth_pending) {
         err = sparkplug_session_publish_birth();
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "failed to publish NBIRTH: %s", esp_err_to_name(err));
         }
-        return;
-    }
-
-    if (s_state.rebirth_pending && s_state.mqtt_connected && s_state.ncmd_subscribed
-        && s_state.has_temperature && sparkplug_session_primary_host_ready()) {
-        err = sparkplug_session_publish_birth();
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "failed to publish rebirth NBIRTH: %s", esp_err_to_name(err));
-        }
-        return;
-    }
-
-    if (sparkplug_session_should_publish(force_publish)) {
-        err = sparkplug_session_publish_data();
+    } else if (trigger == SPARKPLUG_SESSION_CMD_SENSOR_SAMPLE || trigger == SPARKPLUG_SESSION_CMD_FORCE_PUBLISH) {
+        err = sparkplug_session_publish_data(trigger == SPARKPLUG_SESSION_CMD_FORCE_PUBLISH);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "failed to publish NDATA: %s", esp_err_to_name(err));
         }
@@ -776,17 +749,19 @@ static void sparkplug_session_handle_command(const sparkplug_session_cmd_t *cmd)
         }
         break;
     case SPARKPLUG_SESSION_CMD_SENSOR_SAMPLE:
-        sparkplug_session_store_sample(&cmd->reading, cmd->sample_time_ms);
-        sparkplug_session_maybe_publish_after_sample(false);
+        if (cmd->reading.valid) {
+            sparkplug_session_store_sample(&cmd->reading, cmd->sample_time_ms);
+            sparkplug_session_maybe_publish(cmd->type);
+        }
         break;
     case SPARKPLUG_SESSION_CMD_FORCE_PUBLISH:
-        sparkplug_session_maybe_publish_after_sample(true);
+        sparkplug_session_maybe_publish(cmd->type);
         break;
     case SPARKPLUG_SESSION_CMD_FORCE_REBIRTH:
     case SPARKPLUG_SESSION_CMD_MQTT_REBIRTH_REQUEST:
         s_state.rebirth_pending = true;
         sparkplug_session_refresh_status();
-        sparkplug_session_maybe_publish_after_sample(false);
+        sparkplug_session_maybe_publish(cmd->type);
         break;
     case SPARKPLUG_SESSION_CMD_SET_DISCONNECT_SIM_ENABLED:
         sparkplug_session_set_disconnect_sim_enabled_internal(cmd->enabled);
@@ -828,7 +803,7 @@ static void sparkplug_session_handle_command(const sparkplug_session_cmd_t *cmd)
             s_state.state_subscribed = true;
         }
         sparkplug_session_refresh_status();
-        sparkplug_session_maybe_publish_after_sample(false);
+        sparkplug_session_maybe_publish(cmd->type);
         break;
     case SPARKPLUG_SESSION_CMD_MQTT_DISCONNECTED:
         s_state.mqtt_reconnect_count++;
@@ -841,7 +816,7 @@ static void sparkplug_session_handle_command(const sparkplug_session_cmd_t *cmd)
         s_state.primary_host_last_timestamp = cmd->host.timestamp;
         s_state.primary_host_online = cmd->host.online;
         if (s_state.primary_host_online) {
-            sparkplug_session_maybe_publish_after_sample(false);
+            sparkplug_session_maybe_publish(cmd->type);
         } else {
             sparkplug_session_close(true);
         }

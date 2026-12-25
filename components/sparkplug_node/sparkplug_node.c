@@ -6,6 +6,14 @@
 #include "sparkplug_node.h"
 
 #include <stdio.h>
+#include <string.h>
+
+#include "pb_common.h"
+
+static bool valid_topic_id(const char *id)
+{
+    return id && *id && !strpbrk(id, "+/#") && pb_validate_utf8(id);
+}
 
 static const char *sparkplug_node_topic_type_suffix(sparkplug_node_topic_type_t topic_type)
 {
@@ -32,7 +40,8 @@ esp_err_t sparkplug_node_build_topic(
     const char *suffix = NULL;
     int written = 0;
 
-    if (config == NULL || config->group_id == NULL || config->node_id == NULL || buffer == NULL || buffer_size == 0U) {
+    if (config == NULL || !valid_topic_id(config->group_id) || !valid_topic_id(config->node_id)
+        || buffer == NULL || buffer_size == 0U) {
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -66,7 +75,7 @@ esp_err_t sparkplug_node_build_state_topic(
 {
     int written = 0;
 
-    if (host_id == NULL || buffer == NULL || buffer_size == 0U) {
+    if (!valid_topic_id(host_id) || buffer == NULL || buffer_size == 0U) {
         return ESP_ERR_INVALID_ARG;
     }
 

@@ -58,7 +58,7 @@ static app_config_t s_app_config = {
     .temperature = {
         .engineering_unit = "Celsius",
         .publish_deadband_c = 0.2f,
-        .max_publish_interval_ms = 60000U,
+        .max_publish_interval_ms = 0U,
     },
     .time = {
         .sntp_server = "pool.ntp.org",

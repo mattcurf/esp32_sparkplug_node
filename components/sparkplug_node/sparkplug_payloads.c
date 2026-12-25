@@ -5,6 +5,7 @@
 
 #include "sparkplug_node.h"
 
+#include <math.h>
 #include <string.h>
 
 #include "pb_encode.h"
@@ -194,43 +195,67 @@ esp_err_t sparkplug_node_encode_ndata(
     size_t buffer_size,
     size_t *encoded_size)
 {
-    return sparkplug_node_encode_sample(payload, payload ? payload->timestamp_ms : 0, buffer, buffer_size, encoded_size);
+    return sparkplug_node_encode_sample(payload, DATA_BOTH, payload ? payload->timestamp_ms : 0,
+                                        buffer, buffer_size, encoded_size);
+}
+
+sparkplug_data_fields_t sparkplug_node_changed_fields(const sparkplug_node_data_payload_t *sample,
+                                                      float published_temperature, float published_sinewave,
+                                                      float deadband, bool force)
+{
+    if (force) {
+        return DATA_BOTH;
+    }
+    sparkplug_data_fields_t fields = 0;
+    float delta = fabsf(sample->temperature_c - published_temperature);
+    if (delta > 0 && delta >= deadband) {
+        fields |= DATA_TEMPERATURE;
+    }
+    if (sample->synthetic_sinewave != published_sinewave) {
+        fields |= DATA_SINEWAVE;
+    }
+    return fields;
 }
 
 esp_err_t sparkplug_node_encode_sample(
     const sparkplug_node_data_payload_t *payload,
+    sparkplug_data_fields_t fields,
     uint64_t sample_time_ms,
     uint8_t *buffer,
     size_t buffer_size,
     size_t *encoded_size)
 {
     org_eclipse_tahu_protobuf_Payload message = org_eclipse_tahu_protobuf_Payload_init_zero;
-    const sparkplug_node_metric_descriptor_t metrics[] = {
-        {
+    if (!fields || (fields & ~DATA_BOTH) || !payload || !buffer || !encoded_size) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    sparkplug_node_metric_descriptor_t metrics[2];
+    size_t count = 0;
+    if (fields & DATA_TEMPERATURE) {
+        metrics[count++] = (sparkplug_node_metric_descriptor_t){
             .has_alias = true,
             .alias = SPARKPLUG_NODE_METRIC_ALIAS_TEMPERATURE_C,
             .has_timestamp = true,
             .timestamp_ms = sample_time_ms,
             .value_type = SPARKPLUG_NODE_VALUE_FLOAT,
-            .value.float_value = payload != NULL ? payload->temperature_c : 0.0f,
-        },
-        {
+            .value.float_value = payload->temperature_c,
+        };
+    }
+    if (fields & DATA_SINEWAVE) {
+        metrics[count++] = (sparkplug_node_metric_descriptor_t){
             .has_alias = true,
             .alias = SPARKPLUG_NODE_METRIC_ALIAS_SYNTHETIC_SINEWAVE,
             .has_timestamp = true,
-            .timestamp_ms = payload != NULL ? payload->timestamp_ms : 0U,
+            .timestamp_ms = payload->timestamp_ms,
             .value_type = SPARKPLUG_NODE_VALUE_FLOAT,
-            .value.float_value = payload != NULL ? payload->synthetic_sinewave : 0.0f,
-        },
-    };
+            .value.float_value = payload->synthetic_sinewave,
+        };
+    }
     const sparkplug_node_metric_list_t metric_list = {
         .metrics = metrics,
-        .metric_count = sizeof(metrics) / sizeof(metrics[0]),
+        .metric_count = count,
     };
-
-    if (payload == NULL || buffer == NULL || encoded_size == NULL) {
-        return ESP_ERR_INVALID_ARG;
-    }
 
     message.has_timestamp = true;
     message.timestamp = payload->timestamp_ms;

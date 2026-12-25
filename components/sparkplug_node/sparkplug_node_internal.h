@@ -13,7 +13,18 @@
 #include "sparkplug_b.pb.h"
 #include "sparkplug_node.h"
 
+typedef enum {
+    DATA_TEMPERATURE = 1,
+    DATA_SINEWAVE = 2,
+    DATA_BOTH = DATA_TEMPERATURE | DATA_SINEWAVE,
+} sparkplug_data_fields_t;
+
+sparkplug_data_fields_t sparkplug_node_changed_fields(const sparkplug_node_data_payload_t *sample,
+                                                      float published_temperature, float published_sinewave,
+                                                      float deadband, bool force);
+
 esp_err_t sparkplug_node_encode_sample(const sparkplug_node_data_payload_t *payload,
+                                       sparkplug_data_fields_t fields,
                                        uint64_t sample_time_ms, uint8_t *buffer,
                                        size_t buffer_size, size_t *encoded_size);
 

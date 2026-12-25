@@ -18,5 +18,5 @@ idf_component_register(
     REQUIRES app_config esp_timer mqtt sensor_tmp36 time_sync wifi_manager
 )
 
-target_compile_definitions(${COMPONENT_LIB} PRIVATE PB_FIELD_32BIT=1)
+target_compile_definitions(${COMPONENT_LIB} PRIVATE PB_FIELD_32BIT=1 PB_VALIDATE_UTF8=1)
 target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_transport_write")
