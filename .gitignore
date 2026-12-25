@@ -10,4 +10,5 @@
 
 # Host-specific cruft
 .DS_Store
+/.bdseq-*
 /.amp/portals/*

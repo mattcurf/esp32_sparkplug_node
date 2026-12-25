@@ -50,6 +50,7 @@ typedef enum {
     SPARKPLUG_SESSION_CMD_MQTT_DISCONNECTED,
     SPARKPLUG_SESSION_CMD_MQTT_SUBSCRIBED,
     SPARKPLUG_SESSION_CMD_MQTT_REBIRTH_REQUEST,
+    SPARKPLUG_SESSION_CMD_MQTT_DEVICE_REPORTING,
     SPARKPLUG_SESSION_CMD_SET_DISCONNECT_SIM_ENABLED,
     SPARKPLUG_SESSION_CMD_PRIMARY_HOST_STATE,
 } sparkplug_session_cmd_type_t;
@@ -79,6 +80,9 @@ typedef struct {
     bool mqtt_started;
     bool mqtt_connected;
     bool ncmd_subscribed;
+    bool device_configured;
+    bool dcmd_subscribed;
+    bool reporting_enabled;
     bool session_active;
     bool birth_complete;
     bool rebirth_pending;
@@ -105,10 +109,15 @@ typedef struct {
     char topic_ndata[SPARKPLUG_SESSION_TOPIC_MAX_LEN];
     char topic_ndeath[SPARKPLUG_SESSION_TOPIC_MAX_LEN];
     char topic_ncmd[SPARKPLUG_SESSION_TOPIC_MAX_LEN];
+    char topic_dbirth[SPARKPLUG_SESSION_TOPIC_MAX_LEN];
+    char topic_ddata[SPARKPLUG_SESSION_TOPIC_MAX_LEN];
+    char topic_ddeath[SPARKPLUG_SESSION_TOPIC_MAX_LEN];
+    char topic_dcmd[SPARKPLUG_SESSION_TOPIC_MAX_LEN];
     char topic_state[SPARKPLUG_SESSION_TOPIC_MAX_LEN];
     uint8_t will_payload[SPARKPLUG_SESSION_PAYLOAD_MAX_LEN];
     size_t will_payload_len;
     int ncmd_subscribe_msg_id;
+    int dcmd_subscribe_msg_id;
     int state_subscribe_msg_id;
     sparkplug_session_status_t status_snapshot;
 } sparkplug_session_state_t;
@@ -313,6 +322,36 @@ static esp_err_t sparkplug_session_publish_bytes(const char *topic,
     return msg_id >= 0 ? ESP_OK : ESP_FAIL;
 }
 
+static esp_err_t sparkplug_session_publish_device(sparkplug_node_topic_type_t type, bool reporting_changed)
+{
+    const int64_t now = time_sync_now_ms();
+    const sparkplug_device_payload_t payload = {
+        .timestamp_ms = now,
+        .sample_time_ms = s_state.last_sample_ms > 0 ? s_state.last_sample_ms : now,
+        .seq = (uint8_t)(s_state.seq + 1U),
+        .temperature_c = s_state.last_temperature_c,
+        .reporting_enabled = s_state.reporting_enabled,
+        .reporting_changed = reporting_changed,
+    };
+    uint8_t buffer[SPARKPLUG_SESSION_PAYLOAD_MAX_LEN];
+    size_t size;
+    esp_err_t err = sparkplug_node_encode_device(type, &payload, buffer, sizeof(buffer), &size);
+    if (err != ESP_OK) {
+        return err;
+    }
+    const char *topic = type == SPARKPLUG_NODE_TOPIC_DBIRTH ? s_state.topic_dbirth :
+                        type == SPARKPLUG_NODE_TOPIC_DDATA ? s_state.topic_ddata : s_state.topic_ddeath;
+    err = sparkplug_session_publish_bytes(topic, buffer, size);
+    if (err == ESP_OK) {
+        s_state.seq = payload.seq;
+        s_state.last_publish_ms = now;
+        sparkplug_session_set_last_message(type == SPARKPLUG_NODE_TOPIC_DBIRTH ? "DBIRTH" :
+                                           type == SPARKPLUG_NODE_TOPIC_DDATA ? "DDATA" : "DDEATH");
+        ESP_LOGI(TAG, "published %s seq=%u", s_state.last_message, s_state.seq);
+    }
+    return err;
+}
+
 static esp_err_t sparkplug_session_publish_birth(void)
 {
     const int64_t publish_time_ms = time_sync_now_ms();
@@ -340,20 +379,28 @@ static esp_err_t sparkplug_session_publish_birth(void)
         return err;
     }
 
-    s_state.birth_complete = true;
-    s_state.rebirth_pending = false;
-    s_state.session_active = true;
     s_state.seq = 0U;
     s_state.last_publish_ms = (int64_t)payload.timestamp_ms;
     s_state.last_published_temperature_c = payload.temperature_c;
     s_state.last_published_sinewave = payload.synthetic_sinewave;
     sparkplug_session_set_last_message("NBIRTH");
-    sparkplug_session_refresh_status();
     ESP_LOGI(TAG,
              "published NBIRTH bdSeq=%llu temperature=%.2fC synthetic=%.2f",
              (unsigned long long)s_state.bdseq,
              (double)s_state.last_temperature_c,
              (double)payload.synthetic_sinewave);
+    if (s_state.device_configured) {
+        s_state.birth_complete = false;
+        s_state.session_active = false;
+        err = sparkplug_session_publish_device(SPARKPLUG_NODE_TOPIC_DBIRTH, false);
+        if (err != ESP_OK) {
+            return err;
+        }
+    }
+    s_state.birth_complete = true;
+    s_state.rebirth_pending = false;
+    s_state.session_active = true;
+    sparkplug_session_refresh_status();
     return ESP_OK;
 }
 
@@ -400,11 +447,18 @@ static esp_err_t sparkplug_session_publish_data(bool force)
     sparkplug_session_refresh_status();
     ESP_LOGI(TAG, "published NDATA seq=%u%s%s", s_state.seq,
              fields & DATA_TEMPERATURE ? " temperature" : "", fields & DATA_SINEWAVE ? " synthetic" : "");
+    if (s_state.device_configured && s_state.reporting_enabled && (fields & DATA_TEMPERATURE)) {
+        return sparkplug_session_publish_device(SPARKPLUG_NODE_TOPIC_DDATA, false);
+    }
     return ESP_OK;
 }
 
 static esp_err_t sparkplug_session_publish_death(void)
 {
+    if (s_state.device_configured && s_state.birth_complete &&
+        sparkplug_session_publish_device(SPARKPLUG_NODE_TOPIC_DDEATH, false) != ESP_OK) {
+        ESP_LOGW(TAG, "DDEATH failed, proceeding with NDEATH");
+    }
     sparkplug_node_death_payload_t payload = {
         .timestamp_ms = (uint64_t)time_sync_now_ms(),
         .bdseq = s_state.bdseq,
@@ -433,6 +487,7 @@ static esp_err_t sparkplug_session_prepare_topics(void)
     sparkplug_node_topic_config_t topic_config = {
         .group_id = app_config_get()->sparkplug.group_id,
         .node_id = app_config_get()->sparkplug.node_id,
+        .device_id = app_config_get()->sparkplug.device_id,
     };
     esp_err_t err;
 
@@ -463,6 +518,18 @@ static esp_err_t sparkplug_session_prepare_topics(void)
                                      sizeof(s_state.topic_ncmd));
     if (err != ESP_OK) {
         return err;
+    }
+
+    s_state.device_configured = topic_config.device_id != NULL;
+    if (s_state.device_configured) {
+        ESP_RETURN_ON_ERROR(sparkplug_node_build_topic(&topic_config, SPARKPLUG_NODE_TOPIC_DBIRTH,
+                            s_state.topic_dbirth, sizeof(s_state.topic_dbirth)), TAG, "invalid DBIRTH topic");
+        ESP_RETURN_ON_ERROR(sparkplug_node_build_topic(&topic_config, SPARKPLUG_NODE_TOPIC_DDATA,
+                            s_state.topic_ddata, sizeof(s_state.topic_ddata)), TAG, "invalid DDATA topic");
+        ESP_RETURN_ON_ERROR(sparkplug_node_build_topic(&topic_config, SPARKPLUG_NODE_TOPIC_DDEATH,
+                            s_state.topic_ddeath, sizeof(s_state.topic_ddeath)), TAG, "invalid DDEATH topic");
+        ESP_RETURN_ON_ERROR(sparkplug_node_build_topic(&topic_config, SPARKPLUG_NODE_TOPIC_DCMD,
+                            s_state.topic_dcmd, sizeof(s_state.topic_dcmd)), TAG, "invalid DCMD topic");
     }
 
     const char *primary_host_id = app_config_get()->sparkplug.primary_host_id;
@@ -522,6 +589,7 @@ static void sparkplug_session_close(bool intentional)
     s_state.mqtt_started = false;
     s_state.mqtt_connected = false;
     s_state.ncmd_subscribed = false;
+    s_state.dcmd_subscribed = false;
     s_state.state_subscribed = false;
     s_state.birth_complete = false;
     s_state.session_active = false;
@@ -636,6 +704,7 @@ static esp_err_t sparkplug_session_start_client(void)
     s_state.session_active = false;
     s_state.primary_host_online = false;
     s_state.ncmd_subscribe_msg_id = -1;
+    s_state.dcmd_subscribe_msg_id = -1;
     s_state.state_subscribe_msg_id = -1;
     sparkplug_session_set_last_message("");
 
@@ -692,18 +761,22 @@ static void sparkplug_session_maybe_publish(sparkplug_session_cmd_type_t trigger
     esp_err_t err;
 
     if (!s_state.mqtt_connected || !s_state.ncmd_subscribed || !s_state.has_temperature
+        || (s_state.device_configured && !s_state.dcmd_subscribed)
         || !sparkplug_session_primary_host_ready()) {
         return;
     }
     if (!s_state.birth_complete || s_state.rebirth_pending) {
         err = sparkplug_session_publish_birth();
         if (err != ESP_OK) {
-            ESP_LOGE(TAG, "failed to publish NBIRTH: %s", esp_err_to_name(err));
+            ESP_LOGE(TAG, "failed to publish birth sequence: %s", esp_err_to_name(err));
         }
     } else if (trigger == SPARKPLUG_SESSION_CMD_SENSOR_SAMPLE || trigger == SPARKPLUG_SESSION_CMD_FORCE_PUBLISH) {
         err = sparkplug_session_publish_data(trigger == SPARKPLUG_SESSION_CMD_FORCE_PUBLISH);
         if (err != ESP_OK) {
-            ESP_LOGE(TAG, "failed to publish NDATA: %s", esp_err_to_name(err));
+            ESP_LOGE(TAG, "failed to publish data: %s", esp_err_to_name(err));
+            if (s_state.device_configured) {
+                s_state.rebirth_pending = true;
+            }
         }
     }
 }
@@ -766,6 +839,15 @@ static void sparkplug_session_handle_command(const sparkplug_session_cmd_t *cmd)
     case SPARKPLUG_SESSION_CMD_SET_DISCONNECT_SIM_ENABLED:
         sparkplug_session_set_disconnect_sim_enabled_internal(cmd->enabled);
         break;
+    case SPARKPLUG_SESSION_CMD_MQTT_DEVICE_REPORTING:
+        if (s_state.birth_complete && !s_state.rebirth_pending && s_state.dcmd_subscribed &&
+            s_state.reporting_enabled != cmd->enabled) {
+            s_state.reporting_enabled = cmd->enabled;
+            if (sparkplug_session_publish_device(SPARKPLUG_NODE_TOPIC_DDATA, true) != ESP_OK) {
+                s_state.rebirth_pending = true;
+            }
+        }
+        break;
     case SPARKPLUG_SESSION_CMD_MQTT_CONNECTED:
         s_state.mqtt_connected = true;
         s_state.ncmd_subscribe_msg_id = esp_mqtt_client_subscribe(s_state.client, s_state.topic_ncmd, 1);
@@ -776,6 +858,14 @@ static void sparkplug_session_handle_command(const sparkplug_session_cmd_t *cmd)
             break;
         } else {
             ESP_LOGI(TAG, "subscribed to %s msg_id=%d", s_state.topic_ncmd, s_state.ncmd_subscribe_msg_id);
+        }
+        if (s_state.device_configured) {
+            s_state.dcmd_subscribe_msg_id = esp_mqtt_client_subscribe(s_state.client, s_state.topic_dcmd, 1);
+            if (s_state.dcmd_subscribe_msg_id < 0) {
+                ESP_LOGE(TAG, "failed to subscribe to DCMD topic");
+                sparkplug_session_close(true);
+                break;
+            }
         }
         if (s_state.primary_host_configured) {
             s_state.state_subscribe_msg_id = esp_mqtt_client_subscribe(s_state.client, s_state.topic_state, 1);
@@ -789,6 +879,7 @@ static void sparkplug_session_handle_command(const sparkplug_session_cmd_t *cmd)
         break;
     case SPARKPLUG_SESSION_CMD_MQTT_SUBSCRIBED:
         if (cmd->msg_id <= 0 || (cmd->msg_id != s_state.ncmd_subscribe_msg_id &&
+                                 cmd->msg_id != s_state.dcmd_subscribe_msg_id &&
                                  cmd->msg_id != s_state.state_subscribe_msg_id)) {
             break;
         }
@@ -799,6 +890,8 @@ static void sparkplug_session_handle_command(const sparkplug_session_cmd_t *cmd)
         }
         if (cmd->msg_id == s_state.ncmd_subscribe_msg_id) {
             s_state.ncmd_subscribed = true;
+        } else if (cmd->msg_id == s_state.dcmd_subscribe_msg_id) {
+            s_state.dcmd_subscribed = true;
         } else {
             s_state.state_subscribed = true;
         }
@@ -888,6 +981,9 @@ static void sparkplug_session_mqtt_event_handler(void *handler_args,
             if (event->topic_len == strlen(s_state.topic_ncmd) &&
                 memcmp(event->topic, s_state.topic_ncmd, event->topic_len) == 0) {
                 kind = CONTROL_NCMD;
+            } else if (s_state.device_configured && event->topic_len == strlen(s_state.topic_dcmd) &&
+                       memcmp(event->topic, s_state.topic_dcmd, event->topic_len) == 0) {
+                kind = CONTROL_DCMD;
             } else if (s_state.primary_host_configured && event->topic_len == strlen(s_state.topic_state) &&
                        memcmp(event->topic, s_state.topic_state, event->topic_len) == 0) {
                 kind = CONTROL_STATE;
@@ -904,6 +1000,14 @@ static void sparkplug_session_mqtt_event_handler(void *handler_args,
                 return;
             }
             cmd.type = SPARKPLUG_SESSION_CMD_MQTT_REBIRTH_REQUEST;
+        } else if (message->kind == CONTROL_DCMD) {
+            sparkplug_device_dcmd_t decoded;
+            if (sparkplug_node_decode_dcmd(message->data, message->used, &decoded) != ESP_OK ||
+                !decoded.has_reporting_enabled) {
+                return;
+            }
+            cmd.type = SPARKPLUG_SESSION_CMD_MQTT_DEVICE_REPORTING;
+            cmd.enabled = decoded.reporting_enabled;
         } else if (sparkplug_decode_state(message->data, message->used, &cmd.host)) {
             cmd.type = SPARKPLUG_SESSION_CMD_PRIMARY_HOST_STATE;
         } else {
@@ -952,6 +1056,7 @@ esp_err_t sparkplug_session_init(void)
     }
 
     s_state.initialized = true;
+    s_state.reporting_enabled = true;
     s_state.disconnect_sim_enabled = true;
     memset(&s_state.status_snapshot, 0, sizeof(s_state.status_snapshot));
     sparkplug_session_set_last_message("");

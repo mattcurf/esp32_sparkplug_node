@@ -33,6 +33,7 @@ static app_config_t s_app_config = {
         .password = NULL,
         .group_id = "home",
         .node_id = NULL,
+        .device_id = NULL,
         .topic_nbirth = "spBv1.0/home/NBIRTH/sensor",
         .topic_ndata = "spBv1.0/home/NDATA/sensor",
         .topic_ndeath = "spBv1.0/home/NDEATH/sensor",

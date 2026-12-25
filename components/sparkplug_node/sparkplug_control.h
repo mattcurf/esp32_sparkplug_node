@@ -14,6 +14,7 @@ typedef enum {
     CONTROL_NONE,
     CONTROL_STATE,
     CONTROL_NCMD,
+    CONTROL_DCMD,
 } sparkplug_control_kind_t;
 
 typedef struct {

@@ -266,6 +266,55 @@ esp_err_t sparkplug_node_encode_sample(
     return sparkplug_node_encode_payload(&message, buffer, buffer_size, encoded_size) ? ESP_OK : ESP_FAIL;
 }
 
+esp_err_t sparkplug_node_encode_device(sparkplug_node_topic_type_t type,
+                                       const sparkplug_device_payload_t *payload,
+                                       uint8_t *buffer, size_t buffer_size, size_t *encoded_size)
+{
+    const bool birth = type == SPARKPLUG_NODE_TOPIC_DBIRTH;
+    const bool data = type == SPARKPLUG_NODE_TOPIC_DDATA;
+    if (!payload || !buffer || !encoded_size || (!birth && !data && type != SPARKPLUG_NODE_TOPIC_DDEATH)
+        || (data && !payload->reporting_enabled && !payload->reporting_changed)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    org_eclipse_tahu_protobuf_Payload message = org_eclipse_tahu_protobuf_Payload_init_zero;
+    message.has_timestamp = true;
+    message.timestamp = payload->timestamp_ms;
+    message.has_seq = true;
+    message.seq = payload->seq;
+
+    sparkplug_node_metric_descriptor_t metrics[2];
+    sparkplug_node_metric_list_t list = {.metrics = metrics};
+    if (birth || (data && payload->reporting_enabled)) {
+        metrics[list.metric_count++] = (sparkplug_node_metric_descriptor_t){
+            .name = birth ? SPARKPLUG_DEVICE_NAME_TEMPERATURE_F : NULL,
+            .has_alias = true,
+            .alias = SPARKPLUG_DEVICE_ALIAS_TEMPERATURE_F,
+            .has_timestamp = true,
+            .timestamp_ms = birth ? payload->timestamp_ms : payload->sample_time_ms,
+            .has_datatype = birth,
+            .datatype = org_eclipse_tahu_protobuf_DataType_Float,
+            .value_type = SPARKPLUG_NODE_VALUE_FLOAT,
+            .value.float_value = payload->temperature_c * 1.8f + 32.0f,
+        };
+    }
+    if (birth || (data && payload->reporting_changed)) {
+        metrics[list.metric_count++] = (sparkplug_node_metric_descriptor_t){
+            .name = birth ? SPARKPLUG_DEVICE_NAME_REPORTING : NULL,
+            .has_alias = true,
+            .alias = SPARKPLUG_DEVICE_ALIAS_REPORTING,
+            .has_timestamp = true,
+            .timestamp_ms = payload->timestamp_ms,
+            .has_datatype = birth,
+            .datatype = org_eclipse_tahu_protobuf_DataType_Boolean,
+            .value_type = SPARKPLUG_NODE_VALUE_BOOL,
+            .value.bool_value = payload->reporting_enabled,
+        };
+    }
+    sparkplug_node_prepare_metric_callback(&message, &list);
+    return sparkplug_node_encode_payload(&message, buffer, buffer_size, encoded_size) ? ESP_OK : ESP_FAIL;
+}
+
 esp_err_t sparkplug_node_encode_ndeath(
     const sparkplug_node_death_payload_t *payload,
     uint8_t *buffer,

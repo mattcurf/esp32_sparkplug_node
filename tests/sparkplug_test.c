@@ -94,6 +94,14 @@ static void test_topic_ids(void)
     assert(sparkplug_node_build_topic(&config, SPARKPLUG_NODE_TOPIC_NCMD, topic, 8) == ESP_ERR_INVALID_SIZE);
     assert(sparkplug_node_build_state_topic("主機", topic, sizeof(topic)) == ESP_OK);
     assert(!strcmp(topic, "spBv1.0/STATE/主機"));
+    config.device_id = "dev";
+    assert(sparkplug_node_build_topic(&config, SPARKPLUG_NODE_TOPIC_NBIRTH, topic, sizeof(topic)) == ESP_OK);
+    assert(!strcmp(topic, "spBv1.0/工場/NBIRTH/café"));
+    assert(sparkplug_node_build_topic(&config, SPARKPLUG_NODE_TOPIC_DBIRTH, topic, sizeof(topic)) == ESP_OK);
+    assert(!strcmp(topic, "spBv1.0/工場/DBIRTH/café/dev"));
+    assert(sparkplug_node_build_topic(&config, SPARKPLUG_NODE_TOPIC_DCMD, topic, sizeof(topic)) == ESP_OK);
+    assert(!strcmp(topic, "spBv1.0/工場/DCMD/café/dev"));
+    assert(sparkplug_node_build_topic(&config, SPARKPLUG_NODE_TOPIC_DDATA, topic, 8) == ESP_ERR_INVALID_SIZE);
     const char *invalid[] = {NULL, "", "g+", "a/b", "#", "\x80", "\xc0\xaf", "\xed\xa0\x80",
                              "\xf4\x90\x80\x80", "\xe2\x82"};
     for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
@@ -103,6 +111,9 @@ static void test_topic_ids(void)
         config.group_id = "group";
         config.node_id = invalid[i];
         assert(sparkplug_node_build_topic(&config, SPARKPLUG_NODE_TOPIC_NCMD, topic, sizeof(topic)) == ESP_ERR_INVALID_ARG);
+        config.node_id = "node";
+        config.device_id = invalid[i];
+        assert(sparkplug_node_build_topic(&config, SPARKPLUG_NODE_TOPIC_DDEATH, topic, sizeof(topic)) == ESP_ERR_INVALID_ARG);
         assert(sparkplug_node_build_state_topic(invalid[i], topic, sizeof(topic)) == ESP_ERR_INVALID_ARG);
     }
 }
@@ -131,6 +142,65 @@ static void test_rebirth(void)
 #undef CHECK_NCMD
 #undef TRUE_VALUE
 #undef NAME
+}
+
+static void test_device(void)
+{
+    uint8_t buffer[256];
+    size_t size;
+    sparkplug_device_payload_t sample = {
+        .timestamp_ms = 10, .sample_time_ms = 9, .temperature_c = 20, .seq = 1, .reporting_enabled = true,
+    };
+    // Check the exact protobuf fields including 68.0 F, birth metadata and alias-only data.
+    const char birth[] = "\x08\x0a"
+                         "\x12\x1a\x0a\x0dtemperature_f\x10\x04\x18\x0a\x20\x09\x65\x00\x00\x88\x42"
+                         "\x12\x1b\x0a\x11reporting_enabled\x10\x05\x18\x0a\x20\x0b\x70\x01\x18\x01";
+    assert(sparkplug_node_encode_device(SPARKPLUG_NODE_TOPIC_DBIRTH, &sample, buffer, sizeof(buffer), &size) == ESP_OK);
+    assert(size == sizeof(birth) - 1 && !memcmp(buffer, birth, size));
+    sample.seq = 254;
+    const char data[] = "\x08\x0a\x12\x09\x10\x04\x18\x09\x65\x00\x00\x88\x42\x18\xfe\x01";
+    assert(sparkplug_node_encode_device(SPARKPLUG_NODE_TOPIC_DDATA, &sample, buffer, sizeof(buffer), &size) == ESP_OK);
+    assert(size == sizeof(data) - 1 && !memcmp(buffer, data, size));
+    sample.seq++;
+    sample.reporting_enabled = false;
+    sample.reporting_changed = true;
+    const char disabled[] = "\x08\x0a\x12\x06\x10\x05\x18\x0a\x70\x00\x18\xff\x01";
+    assert(sparkplug_node_encode_device(SPARKPLUG_NODE_TOPIC_DDATA, &sample, buffer, sizeof(buffer), &size) == ESP_OK);
+    assert(size == sizeof(disabled) - 1 && !memcmp(buffer, disabled, size));
+    sample.seq++;
+    const char death[] = "\x08\x0a\x18\x00";
+    assert(sparkplug_node_encode_device(SPARKPLUG_NODE_TOPIC_DDEATH, &sample, buffer, sizeof(buffer), &size) == ESP_OK);
+    assert(size == sizeof(death) - 1 && !memcmp(buffer, death, size));
+}
+
+static void test_dcmd(void)
+{
+    sparkplug_device_dcmd_t cmd;
+    sparkplug_control_t message = {0};
+    const char disable[] = "\x12\x15\x0a\x11reporting_enabled\x70\x00";
+    size_t length = sizeof(disable) - 1;
+    assert(!sparkplug_append_fragment(&message, CONTROL_DCMD, length, 0, disable, 6));
+    assert(sparkplug_append_fragment(&message, CONTROL_NONE, length, 6, disable + 6, length - 6));
+    assert(message.kind == CONTROL_DCMD);
+    assert(sparkplug_node_decode_dcmd(message.data, message.used, &cmd) == ESP_OK);
+    assert(cmd.has_reporting_enabled && !cmd.reporting_enabled);
+    const uint8_t enable[] = "\x12\x06\x10\x05\x20\x0b\x70\x01";
+    assert(sparkplug_node_decode_dcmd(enable, sizeof(enable) - 1, &cmd) == ESP_OK);
+    assert(cmd.has_reporting_enabled && cmd.reporting_enabled);
+    assert(sparkplug_node_decode_dcmd(enable, sizeof(enable) - 2, &cmd) == ESP_FAIL);
+    assert(!cmd.has_reporting_enabled);
+#define IGNORE_DCMD(bytes) do { \
+    assert(sparkplug_node_decode_dcmd((const uint8_t *)(bytes), sizeof(bytes) - 1, &cmd) == ESP_OK); \
+    assert(!cmd.has_reporting_enabled); \
+} while (0)
+    IGNORE_DCMD("\x12\x04\x10\x04\x70\x01"); // Read-only metric
+    IGNORE_DCMD("\x12\x06\x10\x05\x20\x09\x70\x01"); // Float datatype
+    IGNORE_DCMD("\x12\x06\x10\x05\x38\x01\x70\x01"); // Null
+    IGNORE_DCMD("\x12\x06\x10\x05\x28\x01\x70\x01"); // Historical
+    IGNORE_DCMD("\x12\x06\x10\x05\x70\x00\x70\x01");
+    IGNORE_DCMD("\x12\x04\x10\x05\x70\x00\x12\x04\x10\x05\x70\x01");
+    IGNORE_DCMD("\x12\x1a\x0a\x14Node Control/Rebirth\x10\x05\x70\x01");
+#undef IGNORE_DCMD
 }
 
 static void test_control_messages(void)
@@ -173,5 +243,7 @@ int main(void)
     test_report_by_exception();
     test_topic_ids();
     test_rebirth();
+    test_device();
+    test_dcmd();
     test_control_messages();
 }

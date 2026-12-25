@@ -26,6 +26,14 @@ static const char *sparkplug_node_topic_type_suffix(sparkplug_node_topic_type_t 
         return "NDEATH";
     case SPARKPLUG_NODE_TOPIC_NCMD:
         return "NCMD";
+    case SPARKPLUG_NODE_TOPIC_DBIRTH:
+        return "DBIRTH";
+    case SPARKPLUG_NODE_TOPIC_DDATA:
+        return "DDATA";
+    case SPARKPLUG_NODE_TOPIC_DDEATH:
+        return "DDEATH";
+    case SPARKPLUG_NODE_TOPIC_DCMD:
+        return "DCMD";
     default:
         return NULL;
     }
@@ -46,18 +54,21 @@ esp_err_t sparkplug_node_build_topic(
     }
 
     suffix = sparkplug_node_topic_type_suffix(topic_type);
-    if (suffix == NULL) {
+    const bool device = topic_type >= SPARKPLUG_NODE_TOPIC_DBIRTH;
+    if (suffix == NULL || (device && !valid_topic_id(config->device_id))) {
         return ESP_ERR_INVALID_ARG;
     }
 
     written = snprintf(
         buffer,
         buffer_size,
-        "%s/%s/%s/%s",
+        "%s/%s/%s/%s%s%s",
         SPARKPLUG_NODE_TOPIC_NAMESPACE,
         config->group_id,
         suffix,
-        config->node_id);
+        config->node_id,
+        device ? "/" : "",
+        device ? config->device_id : "");
     if (written < 0) {
         return ESP_FAIL;
     }

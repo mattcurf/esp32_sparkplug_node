@@ -28,7 +28,6 @@ The original project code in this repository is licensed under Apache 2.0. This 
 - `app_main`: startup ordering, top-level wiring, and MQTT connection status LED updates
 
 ## Deliberate Out-Of-Scope Items
-- No Device support (`DBIRTH` / `DDATA` / `DDEATH` / `DCMD`). This firmware is intentionally node-only, and Sparkplug devices are optional.
 - No multi-MQTT-server support. This is optional per the spec and only relevant when a Primary Host is configured to coordinate multiple brokers.
 
 ## Fixed Runtime Inputs
@@ -91,6 +90,27 @@ Implemented message types:
 - `NDATA`
 - `NDEATH`
 - `NCMD` rebirth requires the exact name `Node Control/Rebirth`, no alias and a Boolean value of `true`. Omit the datatype or specify `Boolean`. Null, historical and conflicting rebirth commands are ignored.
+
+## Optional TMP36 device
+
+Leave `.sparkplug.device_id = NULL` for node-only operation (the default). Set it to `"dev"` in `components/app_config/app_config.c` to expose one logical device backed by the same TMP36. The device ID follows the same validation rules as the node ID, and the complete topic must fit in 63 bytes.
+
+The node subscribes to `spBv1.0/home/DCMD/<node_id>/dev` and waits for its QoS 1 grant alongside the other required subscriptions. On connection and every node rebirth, it sends `NBIRTH` (seq 0) followed by `DBIRTH` (seq 1) before any data. Device publications use `spBv1.0/home/<DBIRTH|DDATA|DDEATH>/<node_id>/dev`, QoS 0, no retain, and the same wrapping 0–255 sequence as node data. An intentional shutdown of an active session sends `DDEATH` before `NDEATH`; on connection loss the broker's `NDEATH` Will covers both.
+
+`DBIRTH` declares two metrics:
+
+- `temperature_f` (Float, alias `4`) converts the sample to Fahrenheit. `DDATA` follows the node's temperature deadband and forced publishes, not sine-only updates.
+- `reporting_enabled` (Boolean, alias `5`) starts true. Send a Boolean `DCMD` by name or alias to pause or resume device temperature updates without affecting node data. A change produces `DDATA` with the new setting and, when resuming, the latest temperature. The setting survives rebirth and reconnect but resets on reboot. Null, historical, mistyped and conflicting writes are ignored.
+
+## Linux TCK runner
+
+Install `libmosquitto-dev` on Linux. Run `tests/tck/build.sh` from the repository root. Start the Eclipse Sparkplug 3.0.0 TCK broker on the same machine.
+
+Run `build/tck/linux-node 1883 lab dev host-1` for the primary host test. Use group `home`, node `lab`, device `dev` and host `host-1` in the TCK console. Omit `host-1` for the receive command test, which runs without a primary host. Omit both trailing IDs for a node without a device or primary host.
+
+Use Ctrl+C for a deliberate shutdown. Keep the same working directory across runs. The runner stores the next `bdSeq` in `.bdseq-<port>-<node>` and locks that file during each run.
+
+The runner uses the firmware session and codec with simulated temperatures, Linux clocks, a single-threaded queue and libmosquitto. It does not test ESP-MQTT, FreeRTOS, the sensor or ESP32 reset behavior.
 
 ## Primary Host Application (PHID)
 

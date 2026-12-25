@@ -38,6 +38,7 @@ typedef struct {
     uint16_t metric_temperature_alias;
     uint16_t metric_synthetic_alias;
     const char *primary_host_id;
+    const char *device_id; // NULL for node-only operation.
 } app_config_sparkplug_t;
 
 typedef struct {

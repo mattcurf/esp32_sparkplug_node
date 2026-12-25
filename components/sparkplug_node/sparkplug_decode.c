@@ -12,28 +12,38 @@
 #include "sparkplug_node_internal.h"
 
 typedef struct {
-    bool requested;
+    bool device;
+    bool found;
+    bool value;
     bool conflicting;
-} sparkplug_node_ncmd_decode_t;
+} command_decode_t;
 
-static bool decode_rebirth_name(pb_istream_t *stream, const pb_field_t *field, void **arg)
+typedef struct {
+    const char *expected;
+    bool present;
+    bool matches;
+} command_name_t;
+
+static bool decode_command_name(pb_istream_t *stream, const pb_field_t *field, void **arg)
 {
-    bool *matches = *arg;
-    uint8_t name[sizeof(SPARKPLUG_NODE_METRIC_NAME_NODE_CONTROL_REBIRTH) - 1];
+    command_name_t *name = *arg;
+    size_t length = strlen(name->expected);
+    uint8_t bytes[sizeof(SPARKPLUG_NODE_METRIC_NAME_NODE_CONTROL_REBIRTH)];
     (void)field;
 
-    if (stream->bytes_left != sizeof(name)) {
+    name->present = true;
+    if (stream->bytes_left != length || length > sizeof(bytes)) {
         return pb_read(stream, NULL, stream->bytes_left);
     }
-    if (!pb_read(stream, name, sizeof(name))) {
+    if (!pb_read(stream, bytes, length)) {
         return false;
     }
-    *matches = memcmp(name, SPARKPLUG_NODE_METRIC_NAME_NODE_CONTROL_REBIRTH, sizeof(name)) == 0;
+    name->matches = memcmp(bytes, name->expected, length) == 0;
     return true;
 }
 
 // Protobuf normally keeps the last scalar or oneof value. Don't act on ambiguous commands.
-static bool unambiguous_rebirth(pb_istream_t stream)
+static bool unambiguous_command(pb_istream_t stream)
 {
     uint32_t seen = 0;
     while (stream.bytes_left) {
@@ -59,25 +69,29 @@ static bool unambiguous_rebirth(pb_istream_t stream)
 
 static bool sparkplug_node_decode_metric(pb_istream_t *stream, const pb_field_t *field, void **arg)
 {
-    sparkplug_node_ncmd_decode_t *state = (sparkplug_node_ncmd_decode_t *)(*arg);
+    command_decode_t *state = *arg;
     pb_istream_t original = *stream;
     org_eclipse_tahu_protobuf_Payload_Metric metric = org_eclipse_tahu_protobuf_Payload_Metric_init_zero;
-    bool matches_rebirth = false;
+    command_name_t name = {.expected = state->device ? SPARKPLUG_DEVICE_NAME_REPORTING
+                                                    : SPARKPLUG_NODE_METRIC_NAME_NODE_CONTROL_REBIRTH};
     (void)field;
 
-    metric.name.funcs.decode = decode_rebirth_name;
-    metric.name.arg = &matches_rebirth;
+    metric.name.funcs.decode = decode_command_name;
+    metric.name.arg = &name;
 
     if (!pb_decode(stream, org_eclipse_tahu_protobuf_Payload_Metric_fields, &metric)) {
         return false;
     }
 
-    if (matches_rebirth) {
-        if (!metric.has_alias && !metric.is_null && !metric.is_historical
+    const bool alias_matches = state->device && metric.has_alias && metric.alias == SPARKPLUG_DEVICE_ALIAS_REPORTING;
+    if (name.matches || alias_matches) {
+        if ((!name.present || name.matches) && (!metric.has_alias || alias_matches)
+            && !metric.is_null && !metric.is_historical
             && (!metric.has_datatype || metric.datatype == org_eclipse_tahu_protobuf_DataType_Boolean)
             && metric.which_value == org_eclipse_tahu_protobuf_Payload_Metric_boolean_value_tag
-            && metric.value.boolean_value && unambiguous_rebirth(original)) {
-            state->requested = true;
+            && (!state->found || state->value == metric.value.boolean_value) && unambiguous_command(original)) {
+            state->found = true;
+            state->value = metric.value.boolean_value;
         } else {
             state->conflicting = true;
         }
@@ -86,27 +100,44 @@ static bool sparkplug_node_decode_metric(pb_istream_t *stream, const pb_field_t 
     return true;
 }
 
-esp_err_t sparkplug_node_decode_ncmd(
-    const uint8_t *buffer,
-    size_t buffer_size,
-    sparkplug_node_ncmd_t *command)
+static esp_err_t decode_command(const uint8_t *buffer, size_t buffer_size, command_decode_t *state)
 {
     org_eclipse_tahu_protobuf_Payload payload = org_eclipse_tahu_protobuf_Payload_init_zero;
-    sparkplug_node_ncmd_decode_t state = {0};
     pb_istream_t stream;
 
-    if (buffer == NULL || buffer_size == 0U || command == NULL) {
+    if (buffer == NULL || buffer_size == 0U) {
         return ESP_ERR_INVALID_ARG;
     }
 
-    command->rebirth_requested = false;
     payload.metrics.funcs.decode = sparkplug_node_decode_metric;
-    payload.metrics.arg = &state;
+    payload.metrics.arg = state;
     stream = pb_istream_from_buffer(buffer, buffer_size);
 
     if (!pb_decode(&stream, org_eclipse_tahu_protobuf_Payload_fields, &payload)) {
         return ESP_FAIL;
     }
-    command->rebirth_requested = state.requested && !state.conflicting;
     return ESP_OK;
+}
+
+esp_err_t sparkplug_node_decode_ncmd(const uint8_t *buffer, size_t buffer_size, sparkplug_node_ncmd_t *command)
+{
+    if (!command) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    command_decode_t state = {0};
+    esp_err_t err = decode_command(buffer, buffer_size, &state);
+    command->rebirth_requested = err == ESP_OK && state.found && state.value && !state.conflicting;
+    return err;
+}
+
+esp_err_t sparkplug_node_decode_dcmd(const uint8_t *buffer, size_t buffer_size, sparkplug_device_dcmd_t *command)
+{
+    if (!command) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    command_decode_t state = {.device = true};
+    esp_err_t err = decode_command(buffer, buffer_size, &state);
+    command->has_reporting_enabled = err == ESP_OK && state.found && !state.conflicting;
+    command->reporting_enabled = command->has_reporting_enabled && state.value;
+    return err;
 }
