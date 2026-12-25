@@ -39,6 +39,7 @@ typedef struct {
     uint16_t metric_synthetic_alias;
     const char *primary_host_id;
     const char *device_id; // NULL for node-only operation.
+    bool complex_metrics; // Optional TMP36 Template and DataSet; requires a device.
 } app_config_sparkplug_t;
 
 typedef struct {

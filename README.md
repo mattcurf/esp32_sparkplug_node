@@ -102,6 +102,14 @@ The node subscribes to `spBv1.0/home/DCMD/<node_id>/dev` and waits for its QoS 1
 - `temperature_f` (Float, alias `4`) converts the sample to Fahrenheit. `DDATA` follows the node's temperature deadband and forced publishes, not sine-only updates.
 - `reporting_enabled` (Boolean, alias `5`) starts true. Send a Boolean `DCMD` by name or alias to pause or resume device temperature updates without affecting node data. A change produces `DDATA` with the new setting and, when resuming, the latest temperature. The setting survives rebirth and reconnect but resets on reboot. Null, historical, mistyped and conflicting writes are ignored.
 
+### Optional complex device metrics
+
+For firmware, set both `.device_id = "dev"` and `.complex_metrics = true` in the `sparkplug` initializer in `components/app_config/app_config.c` and rebuild. The default is off. A node without a device always publishes only scalar metrics. The Linux runner enables this profile whenever a device ID is supplied, e.g. `build/tck/linux-node 1883 lab dev`.
+
+- Each `NBIRTH` adds the `TMP36` Template definition (version `1.0`). `DBIRTH` adds `sensor` (alias `6`), a complete instance with `temperature_c` (Float), `reporting_enabled` (Boolean), and a Float `deadband_c` parameter set to the configured publish deadband (definition default `0`).
+- `DBIRTH` also adds `sample` (alias `7`), a one-row DataSet with `sample_ms` (UInt64, Unix milliseconds at acquisition) and `temperature_c` (Float). Each reported temperature replaces the row.
+- `DDATA` uses the birth aliases and datatypes. Merge named Template members into the last instance: ordinary samples update temperature only, pausing updates only the reporting flag and omits the DataSet, and resuming sends both members and the latest row. The new metrics are read-only. Use the existing `reporting_enabled` scalar for commands. No extra messages or sequence numbers are needed.
+
 ## Linux TCK runner
 
 Install `libmosquitto-dev` on Linux. Run `tests/tck/build.sh` from the repository root. Start the Eclipse Sparkplug 3.0.0 TCK broker on the same machine.

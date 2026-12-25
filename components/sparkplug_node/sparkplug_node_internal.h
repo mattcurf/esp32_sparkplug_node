@@ -33,6 +33,8 @@ typedef enum {
     SPARKPLUG_NODE_VALUE_INT64,
     SPARKPLUG_NODE_VALUE_BOOL,
     SPARKPLUG_NODE_VALUE_FLOAT,
+    SPARKPLUG_NODE_VALUE_TEMPLATE,
+    SPARKPLUG_NODE_VALUE_DATASET,
 } sparkplug_node_metric_value_type_t;
 
 typedef struct {
@@ -49,6 +51,7 @@ typedef struct {
         int64_t int64_value;
         bool bool_value;
         float float_value;
+        const sparkplug_device_payload_t *device; // NULL for the NBIRTH definition.
     } value;
 } sparkplug_node_metric_descriptor_t;
 

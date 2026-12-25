@@ -217,6 +217,7 @@ int main(int argc, char **argv)
                                                 .node_id = argc >= 3 ? argv[2] : "sensor",
                                                 .primary_host_id = argc == 5 ? argv[4] : NULL,
                                                 .broker_uri = uri,
+                                                .complex_metrics = argc >= 4,
                                                 .device_id = argc >= 4 ? argv[3] : NULL};
     config.temperature.publish_deadband_c = 0.2f;
     char filename[128];

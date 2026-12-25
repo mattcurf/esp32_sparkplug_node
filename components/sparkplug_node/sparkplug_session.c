@@ -31,7 +31,7 @@
 #define SPARKPLUG_SESSION_TASK_STACK_SIZE 8192
 #define SPARKPLUG_SESSION_TASK_PRIORITY 6
 #define SPARKPLUG_SESSION_TOPIC_MAX_LEN 64
-#define SPARKPLUG_SESSION_PAYLOAD_MAX_LEN 256
+#define SPARKPLUG_SESSION_PAYLOAD_MAX_LEN 512
 #define SPARKPLUG_SESSION_SYNTHETIC_MIN_VALUE 0.0f
 #define SPARKPLUG_SESSION_SYNTHETIC_MAX_VALUE 100.0f
 #define SPARKPLUG_SESSION_SYNTHETIC_PERIOD_MS 20000LL
@@ -332,6 +332,8 @@ static esp_err_t sparkplug_session_publish_device(sparkplug_node_topic_type_t ty
         .temperature_c = s_state.last_temperature_c,
         .reporting_enabled = s_state.reporting_enabled,
         .reporting_changed = reporting_changed,
+        .complex_metrics = app_config_get()->sparkplug.complex_metrics,
+        .deadband_c = app_config_get()->temperature.publish_deadband_c,
     };
     uint8_t buffer[SPARKPLUG_SESSION_PAYLOAD_MAX_LEN];
     size_t size;
@@ -360,6 +362,7 @@ static esp_err_t sparkplug_session_publish_birth(void)
         .bdseq = s_state.bdseq,
         .temperature_c = s_state.last_temperature_c,
         .synthetic_sinewave = sparkplug_session_synthetic_sinewave_at_ms(publish_time_ms),
+        .complex_metrics = s_state.device_configured && app_config_get()->sparkplug.complex_metrics,
     };
     uint8_t buffer[SPARKPLUG_SESSION_PAYLOAD_MAX_LEN] = {0};
     size_t encoded_size = 0;

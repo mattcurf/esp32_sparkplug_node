@@ -26,6 +26,98 @@ static bool sparkplug_node_encode_string(pb_ostream_t *stream, const pb_field_t 
     return pb_encode_string(stream, (const pb_byte_t *)value, strlen(value));
 }
 
+#define SENSOR_DEFINITION "TMP36"
+
+static bool encode_members(pb_ostream_t *stream, const pb_field_t *field, void * const *arg)
+{
+    const sparkplug_node_metric_descriptor_t *outer = *arg;
+    const sparkplug_device_payload_t *device = outer->value.device;
+    // Definitions and DBIRTH declare both members. DDATA mirrors the scalar changes.
+    const bool birth = !device || outer->has_datatype;
+    org_eclipse_tahu_protobuf_Payload_Metric member = org_eclipse_tahu_protobuf_Payload_Metric_init_zero;
+    member.name.funcs.encode = sparkplug_node_encode_string;
+    member.has_datatype = true;
+    member.has_timestamp = true;
+    if (birth || device->reporting_enabled) {
+        member.name.arg = SPARKPLUG_NODE_METRIC_NAME_TEMPERATURE_C;
+        member.timestamp = birth ? outer->timestamp_ms : device->sample_time_ms;
+        member.datatype = org_eclipse_tahu_protobuf_DataType_Float;
+        member.which_value = org_eclipse_tahu_protobuf_Payload_Metric_float_value_tag;
+        member.value.float_value = device ? device->temperature_c : 0.0f;
+        if (!pb_encode_tag_for_field(stream, field) ||
+            !pb_encode_submessage(stream, org_eclipse_tahu_protobuf_Payload_Metric_fields, &member)) {
+            return false;
+        }
+    }
+    if (birth || device->reporting_changed) {
+        member.name.arg = SPARKPLUG_DEVICE_NAME_REPORTING;
+        member.timestamp = device ? device->timestamp_ms : outer->timestamp_ms;
+        member.datatype = org_eclipse_tahu_protobuf_DataType_Boolean;
+        member.which_value = org_eclipse_tahu_protobuf_Payload_Metric_boolean_value_tag;
+        member.value.boolean_value = !device || device->reporting_enabled;
+        return pb_encode_tag_for_field(stream, field) &&
+               pb_encode_submessage(stream, org_eclipse_tahu_protobuf_Payload_Metric_fields, &member);
+    }
+    return true;
+}
+
+static bool encode_deadband(pb_ostream_t *stream, const pb_field_t *field, void * const *arg)
+{
+    const sparkplug_device_payload_t *device = *arg;
+    const org_eclipse_tahu_protobuf_Payload_Template_Parameter parameter = {
+        .name = {.funcs.encode = sparkplug_node_encode_string, .arg = "deadband_c"},
+        .has_type = true,
+        .type = org_eclipse_tahu_protobuf_DataType_Float,
+        .which_value = org_eclipse_tahu_protobuf_Payload_Template_Parameter_float_value_tag,
+        .value.float_value = device ? device->deadband_c : 0.0f,
+    };
+    return pb_encode_tag_for_field(stream, field) &&
+           pb_encode_submessage(stream, org_eclipse_tahu_protobuf_Payload_Template_Parameter_fields, &parameter);
+}
+
+static bool encode_columns(pb_ostream_t *stream, const pb_field_t *field, void * const *arg)
+{
+    (void)arg;
+    void *time = "sample_ms";
+    void *temperature = SPARKPLUG_NODE_METRIC_NAME_TEMPERATURE_C;
+    return sparkplug_node_encode_string(stream, field, &time) &&
+           sparkplug_node_encode_string(stream, field, &temperature);
+}
+
+static bool encode_types(pb_ostream_t *stream, const pb_field_t *field, void * const *arg)
+{
+    (void)arg;
+    return pb_encode_tag_for_field(stream, field) && pb_encode_varint(stream, org_eclipse_tahu_protobuf_DataType_UInt64) &&
+           pb_encode_tag_for_field(stream, field) && pb_encode_varint(stream, org_eclipse_tahu_protobuf_DataType_Float);
+}
+
+static bool encode_cells(pb_ostream_t *stream, const pb_field_t *field, void * const *arg)
+{
+    const sparkplug_device_payload_t *device = *arg;
+    const org_eclipse_tahu_protobuf_Payload_DataSet_DataSetValue cells[] = {
+        {.which_value = org_eclipse_tahu_protobuf_Payload_DataSet_DataSetValue_long_value_tag,
+         .value.long_value = device->sample_time_ms},
+        {.which_value = org_eclipse_tahu_protobuf_Payload_DataSet_DataSetValue_float_value_tag,
+         .value.float_value = device->temperature_c},
+    };
+    for (size_t i = 0; i < sizeof(cells) / sizeof(cells[0]); ++i) {
+        if (!pb_encode_tag_for_field(stream, field) ||
+            !pb_encode_submessage(stream, org_eclipse_tahu_protobuf_Payload_DataSet_DataSetValue_fields, &cells[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool encode_row(pb_ostream_t *stream, const pb_field_t *field, void * const *arg)
+{
+    const org_eclipse_tahu_protobuf_Payload_DataSet_Row row = {
+        .elements = {.funcs.encode = encode_cells, .arg = *arg},
+    };
+    return pb_encode_tag_for_field(stream, field) &&
+           pb_encode_submessage(stream, org_eclipse_tahu_protobuf_Payload_DataSet_Row_fields, &row);
+}
+
 static bool sparkplug_node_encode_metric(
     pb_ostream_t *stream,
     const sparkplug_node_metric_descriptor_t *descriptor)
@@ -65,6 +157,35 @@ static bool sparkplug_node_encode_metric(
     case SPARKPLUG_NODE_VALUE_FLOAT:
         metric.which_value = org_eclipse_tahu_protobuf_Payload_Metric_float_value_tag;
         metric.value.float_value = descriptor->value.float_value;
+        break;
+    case SPARKPLUG_NODE_VALUE_TEMPLATE: {
+        org_eclipse_tahu_protobuf_Payload_Template *sensor = &metric.value.template_value;
+        metric.which_value = org_eclipse_tahu_protobuf_Payload_Metric_template_value_tag;
+        *sensor = (org_eclipse_tahu_protobuf_Payload_Template){0};
+        sensor->has_is_definition = true;
+        sensor->is_definition = descriptor->value.device == NULL;
+        sensor->version.funcs.encode = sparkplug_node_encode_string;
+        sensor->version.arg = "1.0";
+        sensor->metrics.funcs.encode = encode_members;
+        sensor->metrics.arg = (void *)descriptor;
+        if (!sensor->is_definition) {
+            sensor->template_ref.funcs.encode = sparkplug_node_encode_string;
+            sensor->template_ref.arg = SENSOR_DEFINITION;
+        }
+        if (descriptor->has_datatype) {
+            sensor->parameters.funcs.encode = encode_deadband;
+            sensor->parameters.arg = (void *)descriptor->value.device;
+        }
+        break;
+    }
+    case SPARKPLUG_NODE_VALUE_DATASET:
+        metric.which_value = org_eclipse_tahu_protobuf_Payload_Metric_dataset_value_tag;
+        metric.value.dataset_value = (org_eclipse_tahu_protobuf_Payload_DataSet){
+            .has_num_of_columns = true, .num_of_columns = 2,
+            .columns.funcs.encode = encode_columns,
+            .types.funcs.encode = encode_types,
+            .rows = {.funcs.encode = encode_row, .arg = (void *)descriptor->value.device},
+        };
         break;
     default:
         return false;
@@ -170,10 +291,19 @@ esp_err_t sparkplug_node_encode_nbirth(
             .value_type = SPARKPLUG_NODE_VALUE_FLOAT,
             .value.float_value = payload != NULL ? payload->synthetic_sinewave : 0.0f,
         },
+        {
+            .name = SENSOR_DEFINITION,
+            .has_timestamp = true,
+            .timestamp_ms = payload ? payload->timestamp_ms : 0,
+            .has_datatype = true,
+            .datatype = org_eclipse_tahu_protobuf_DataType_Template,
+            .value_type = SPARKPLUG_NODE_VALUE_TEMPLATE,
+            .value.device = NULL,
+        },
     };
     const sparkplug_node_metric_list_t metric_list = {
         .metrics = metrics,
-        .metric_count = sizeof(metrics) / sizeof(metrics[0]),
+        .metric_count = payload && payload->complex_metrics ? 5 : 4,
     };
 
     if (payload == NULL || buffer == NULL || encoded_size == NULL) {
@@ -283,7 +413,7 @@ esp_err_t sparkplug_node_encode_device(sparkplug_node_topic_type_t type,
     message.has_seq = true;
     message.seq = payload->seq;
 
-    sparkplug_node_metric_descriptor_t metrics[2];
+    sparkplug_node_metric_descriptor_t metrics[4];
     sparkplug_node_metric_list_t list = {.metrics = metrics};
     if (birth || (data && payload->reporting_enabled)) {
         metrics[list.metric_count++] = (sparkplug_node_metric_descriptor_t){
@@ -310,6 +440,25 @@ esp_err_t sparkplug_node_encode_device(sparkplug_node_topic_type_t type,
             .value_type = SPARKPLUG_NODE_VALUE_BOOL,
             .value.bool_value = payload->reporting_enabled,
         };
+    }
+    if (payload->complex_metrics && (birth || data)) {
+        metrics[list.metric_count++] = (sparkplug_node_metric_descriptor_t){
+            .name = birth ? "sensor" : NULL,
+            .has_alias = true, .alias = SPARKPLUG_DEVICE_ALIAS_SENSOR,
+            .has_timestamp = true,
+            .timestamp_ms = birth || payload->reporting_changed ? payload->timestamp_ms : payload->sample_time_ms,
+            .has_datatype = birth, .datatype = org_eclipse_tahu_protobuf_DataType_Template,
+            .value_type = SPARKPLUG_NODE_VALUE_TEMPLATE, .value.device = payload,
+        };
+        if (birth || payload->reporting_enabled) {
+            metrics[list.metric_count++] = (sparkplug_node_metric_descriptor_t){
+                .name = birth ? "sample" : NULL,
+                .has_alias = true, .alias = SPARKPLUG_DEVICE_ALIAS_SAMPLE,
+                .has_timestamp = true, .timestamp_ms = birth ? payload->timestamp_ms : payload->sample_time_ms,
+                .has_datatype = birth, .datatype = org_eclipse_tahu_protobuf_DataType_DataSet,
+                .value_type = SPARKPLUG_NODE_VALUE_DATASET, .value.device = payload,
+            };
+        }
     }
     sparkplug_node_prepare_metric_callback(&message, &list);
     return sparkplug_node_encode_payload(&message, buffer, buffer_size, encoded_size) ? ESP_OK : ESP_FAIL;

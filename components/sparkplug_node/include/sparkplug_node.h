@@ -44,6 +44,8 @@ extern "C" {
 #define SPARKPLUG_DEVICE_NAME_REPORTING "reporting_enabled"
 #define SPARKPLUG_DEVICE_ALIAS_TEMPERATURE_F 4U
 #define SPARKPLUG_DEVICE_ALIAS_REPORTING 5U
+#define SPARKPLUG_DEVICE_ALIAS_SENSOR 6U
+#define SPARKPLUG_DEVICE_ALIAS_SAMPLE 7U
 
 typedef enum {
     SPARKPLUG_NODE_TOPIC_NBIRTH = 0,
@@ -67,6 +69,7 @@ typedef struct {
     uint64_t bdseq;
     float temperature_c;
     float synthetic_sinewave;
+    bool complex_metrics;
 } sparkplug_node_birth_payload_t;
 
 typedef struct {
@@ -92,6 +95,8 @@ typedef struct {
     float temperature_c;
     bool reporting_enabled;
     bool reporting_changed;
+    bool complex_metrics;
+    float deadband_c;
 } sparkplug_device_payload_t;
 
 typedef struct {

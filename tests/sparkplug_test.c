@@ -173,6 +173,57 @@ static void test_device(void)
     assert(size == sizeof(death) - 1 && !memcmp(buffer, death, size));
 }
 
+static void test_complex_metrics(void)
+{
+    uint8_t buffer[512];
+    size_t size;
+    sparkplug_node_birth_payload_t node = {.timestamp_ms = 10, .complex_metrics = true};
+    sparkplug_device_payload_t sample = {
+        .timestamp_ms = 10, .sample_time_ms = 9, .seq = 1, .temperature_c = 20,
+        .reporting_enabled = true, .complex_metrics = true, .deadband_c = 0.25f,
+    };
+    // Protobuf fixtures for the new metrics after the existing scalars, through payload.seq.
+#define VERSION "\x0a\x03" "1.0"
+#define REPORTING "\x12\x19\x0a\x11reporting_enabled\x18\x0a\x20\x0b\x70"
+#define DEADBAND "\x1a\x13\x0a\x0a" "deadband_c\x10\x09\x2d"
+#define INSTANCE "\x22\x05TMP36\x28\x00"
+#define ROW "\x8a\x01\x2d\x08\x02\x12\x09sample_ms\x12\x0dtemperature_c\x18\x08\x18\x09" \
+            "\x22\x0b\x0a\x02\x10\x09\x0a\x05\x1d\x00\x00\xa0\x41"
+#define CHECK_SUFFIX(bytes) do { \
+    assert(size >= sizeof(bytes) - 1); \
+    assert(!memcmp(buffer + size - (sizeof(bytes) - 1), bytes, sizeof(bytes) - 1)); \
+} while (0)
+    assert(sparkplug_node_encode_nbirth(&node, buffer, sizeof(buffer), &size) == ESP_OK);
+    CHECK_SUFFIX("\x12\x5f\x0a\x05TMP36\x18\x0a\x20\x13\x92\x01\x51" VERSION
+                 "\x12\x18\x0a\x0dtemperature_c\x18\x0a\x20\x09\x65\x00\x00\x00\x00"
+                 REPORTING "\x01" DEADBAND "\x00\x00\x00\x00\x28\x01\x18\x00");
+    assert(sparkplug_node_encode_device(SPARKPLUG_NODE_TOPIC_DBIRTH, &sample, buffer, sizeof(buffer), &size) == ESP_OK);
+    CHECK_SUFFIX("\x12\x69\x0a\x06sensor\x10\x06\x18\x0a\x20\x13\x92\x01\x58" VERSION
+                 "\x12\x18\x0a\x0dtemperature_c\x18\x0a\x20\x09\x65\x00\x00\xa0\x41"
+                 REPORTING "\x01" DEADBAND "\x00\x00\x80\x3e" INSTANCE
+                 "\x12\x3e\x0a\x06sample\x10\x07\x18\x0a\x20\x10" ROW "\x18\x01");
+    assert(sparkplug_node_encode_device(SPARKPLUG_NODE_TOPIC_DBIRTH, &sample, buffer, size - 1, &size) == ESP_FAIL);
+
+    sample.seq = 3;
+    assert(sparkplug_node_encode_device(SPARKPLUG_NODE_TOPIC_DDATA, &sample, buffer, sizeof(buffer), &size) == ESP_OK);
+    CHECK_SUFFIX("\x12\x2f\x10\x06\x18\x09\x92\x01\x28" VERSION
+                 "\x12\x18\x0a\x0dtemperature_c\x18\x09\x20\x09\x65\x00\x00\xa0\x41" INSTANCE
+                 "\x12\x34\x10\x07\x18\x09" ROW "\x18\x03");
+    sample.reporting_changed = true;
+    sample.reporting_enabled = false;
+    sample.seq++;
+    assert(sparkplug_node_encode_device(SPARKPLUG_NODE_TOPIC_DDATA, &sample, buffer, sizeof(buffer), &size) == ESP_OK);
+    CHECK_SUFFIX("\x12\x30\x10\x06\x18\x0a\x92\x01\x29" VERSION REPORTING "\x00" INSTANCE "\x18\x04");
+    assert(sparkplug_node_encode_device(SPARKPLUG_NODE_TOPIC_DDEATH, &sample, buffer, sizeof(buffer), &size) == ESP_OK);
+    assert(size == 4 && !memcmp(buffer, "\x08\x0a\x18\x04", size));
+#undef CHECK_SUFFIX
+#undef ROW
+#undef INSTANCE
+#undef DEADBAND
+#undef REPORTING
+#undef VERSION
+}
+
 static void test_dcmd(void)
 {
     sparkplug_device_dcmd_t cmd;
@@ -244,6 +295,7 @@ int main(void)
     test_topic_ids();
     test_rebirth();
     test_device();
+    test_complex_metrics();
     test_dcmd();
     test_control_messages();
 }
