@@ -28,7 +28,7 @@ static app_config_t s_app_config = {
         .password = "YOUR_WIFI_PASSWORD",
     },
     .sparkplug = {
-        .broker_uri = "mqtt://broker.example.com:1883",
+        .broker_uris = {"mqtt://broker.example.com:1883"},
 #ifdef CONFIG_MQTT_PROTOCOL_5
         .mqtt5 = true,
 #endif

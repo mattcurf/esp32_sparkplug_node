@@ -41,7 +41,7 @@ const uint8_t cert[] asm("_binary_ca_chain_cert_pem_start") = {0};
 #include "sparkplug_session.c"
 int __real_esp_transport_write(void *t, const char *d, int len, int timeout) { abort(); }
 
-static int port = 1883, keepalive;
+static int port, keepalive;
 static uint8_t disconnect_reason;
 static int sequence_fd;
 // Save the next sequence before processing traffic. SIGKILL cannot run a shutdown hook.
@@ -97,6 +97,8 @@ static void message(struct mosquitto *m, void *u, const struct mosquitto_message
 }
 static void *esp_mqtt_client_init(const esp_mqtt_client_config_t *cfg)
 {
+    if (sscanf(cfg->broker.address.uri, "mqtt://127.0.0.1:%d", &port) != 1)
+        return NULL;
     struct mosquitto *m = mosquitto_new(config.sparkplug.node_id, !cfg->session.disable_clean_session, NULL);
     if (!m)
         return NULL;
@@ -217,27 +219,36 @@ int main(int argc, char **argv)
     }
     if (argc > 5)
         return 2;
-    if (argc >= 2) {
-        char *end;
-        long n = strtol(argv[1], &end, 10);
-        if (*end || n < 1 || n > 65535)
-            return 2;
-        port = n;
-    }
-    char uri[64];
-    snprintf(uri, sizeof(uri), "mqtt://127.0.0.1:%d", port);
     config.sparkplug = (app_config_sparkplug_t){.group_id = "home",
                                                 .mqtt5 = mqtt5,
                                                 .node_id = argc >= 3 ? argv[2] : "sensor",
                                                 .primary_host_id = argc == 5 ? argv[4] : NULL,
-                                                .broker_uri = uri,
                                                 .complex_metrics = argc >= 4,
                                                 .device_id = argc >= 4 ? argv[3] : NULL};
+    char uris[APP_CONFIG_MAX_BROKERS][32];
+    const char *ports = argc >= 2 ? argv[1] : "1883";
+    const char *p = ports;
+    int first_port = 0;
+    for (size_t i = 0; ; ++i) {
+        if (i == APP_CONFIG_MAX_BROKERS || *p < '0' || *p > '9')
+            return 2;
+        char *end;
+        long n = strtol(p, &end, 10);
+        if ((*end && *end != ',') || n < 1 || n > 65535)
+            return 2;
+        if (!i)
+            first_port = n;
+        snprintf(uris[i], sizeof(uris[i]), "mqtt://127.0.0.1:%ld", n);
+        config.sparkplug.broker_uris[i] = uris[i];
+        if (!*end)
+            break;
+        p = end + 1;
+    }
     config.temperature.publish_deadband_c = 0.2f;
     char filename[128];
     if (sparkplug_session_prepare_topics() != ESP_OK)
         return 2;
-    snprintf(filename, sizeof(filename), ".bdseq-%d-%s", port, config.sparkplug.node_id);
+    snprintf(filename, sizeof(filename), ".bdseq-%d-%s", first_port, config.sparkplug.node_id);
     sequence_fd = open(filename, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
     if (sequence_fd < 0 || flock(sequence_fd, LOCK_EX | LOCK_NB)) {
         perror("lock bdSeq");
@@ -253,8 +264,8 @@ int main(int argc, char **argv)
         memcpy(s_restart.topic, s_state.topic_ndeath, sizeof(s_restart.topic));
         s_restart.next_bdseq = bytes[0];
     }
-    fprintf(stderr, "home/%s primary=%s %s\n", config.sparkplug.node_id,
-            config.sparkplug.primary_host_id ?: "none", uri);
+    fprintf(stderr, "home/%s primary=%s ports=%s\n", config.sparkplug.node_id,
+            config.sparkplug.primary_host_id ?: "none", ports);
     signal(SIGINT, interrupt);
     signal(SIGTERM, interrupt);
     signal(SIGPIPE, SIG_IGN);

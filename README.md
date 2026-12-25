@@ -27,9 +27,6 @@ The original project code in this repository is licensed under Apache 2.0. This 
 - `app_console`: UART REPL with runtime diagnostics and manual publish/rebirth actions
 - `app_main`: startup ordering, top-level wiring, and MQTT connection status LED updates
 
-## Deliberate Out-Of-Scope Items
-- No multi-MQTT-server support. This is optional per the spec and only relevant when a Primary Host is configured to coordinate multiple brokers.
-
 ## Fixed Runtime Inputs
 - Target: `esp32`
 - Sensor: `TMP36` on `GPIO32` / `ADC1_CHANNEL_4`
@@ -44,7 +41,7 @@ Before flashing real hardware, update the placeholder connection settings in [co
 
 - set `.wifi.ssid` to your Wi-Fi network name
 - set `.wifi.password` to your Wi-Fi password
-- set `.sparkplug.broker_uri` to your MQTT broker URI, for example `mqtt://broker-host-or-ip:1883`
+- set `.sparkplug.broker_uris` to an ordered list of one to eight broker URIs, for example `.broker_uris = {"mqtt://a.example.com:1883", "mqtt://b.example.com:1883"}`
 - if your broker requires authentication, set `.sparkplug.username` and `.sparkplug.password`
 - if your broker does not require authentication, leave `.sparkplug.username` and `.sparkplug.password` as `NULL`
 - if your board uses a different LED pin or LED polarity, update `.status_led.gpio_num` and `.status_led.active_high`
@@ -54,7 +51,7 @@ MQTT 3.1.1 is the default. To use MQTT 5, run `idf.py menuconfig`, enable **Comp
 
 Group, node and configured Primary Host IDs must be nonempty UTF-8 strings without `+`, `/` or `#`. The firmware rejects invalid IDs and topics longer than 63 bytes at session initialization. Ensure each `group_id/node_id` pair is unique across your MQTT infrastructure. The node cannot check deployment-wide uniqueness; verify generated IDs and avoid cloning a provisioned NVS partition onto other boards.
 
-For TLS brokers, point `.sparkplug.broker_uri` at an `mqtts://` endpoint such as `mqtts://broker-host-or-ip:8883` and replace the embedded CA chain in [components/sparkplug_node/certs/ca-chain.cert.pem](components/sparkplug_node/certs/ca-chain.cert.pem) with the PEM chain that signs your broker certificate.
+For TLS brokers, use an `mqtts://` endpoint such as `mqtts://broker-host-or-ip:8883` and replace the embedded CA chain in [components/sparkplug_node/certs/ca-chain.cert.pem](components/sparkplug_node/certs/ca-chain.cert.pem) with the PEM chain that signs your broker certificate. All brokers share credentials, CA chain and protocol version.
 
 The repository intentionally ships with placeholders for Wi-Fi and MQTT connection details so it can be published safely as open source.
 
@@ -120,7 +117,9 @@ Run `build/tck/linux-node 1883 lab dev host-1` for the primary host test. Use gr
 
 The runner defaults to MQTT 3.1.1 independently of the firmware configuration. Put `--mqtt5` before the port to use MQTT 5, for example `build/tck/linux-node --mqtt5 1883 lab dev host-1`.
 
-Use Ctrl+C for a deliberate shutdown. Keep the same working directory across runs. The runner stores the next `bdSeq` in `.bdseq-<port>-<node>` and locks that file during each run.
+For multiple loopback brokers, replace the port with a comma-separated list: `build/tck/linux-node 1883,1884 lab dev host-1` or `build/tck/linux-node --mqtt5 1883,1884 lab dev host-1`.
+
+Use Ctrl+C for a deliberate shutdown. Keep the same working directory and first port across runs. The runner stores the next `bdSeq` in `.bdseq-<first-port>-<node>` and locks that single file across all broker changes.
 
 The runner uses the firmware session and codec with simulated temperatures, Linux clocks, a single-threaded queue and libmosquitto. It does not test ESP-MQTT, FreeRTOS, the sensor or ESP32 reset behavior.
 
@@ -129,9 +128,11 @@ The runner uses the firmware session and codec with simulated temperatures, Linu
 When `.sparkplug.primary_host_id` is set to a non-`NULL` string, the edge node subscribes to the `spBv1.0/STATE/<primary_host_id>` topic after connecting to the MQTT broker and gates its `NBIRTH` until the Primary Host publishes a `STATE` message with `{"online":true, "timestamp":...}`. Per the Sparkplug 3.0 specification:
 
 - The node waits for QoS 1 grants on `NCMD` and the configured `STATE` topic before `NBIRTH`.
-- The node validates the `online` Boolean and integer `timestamp`. It ignores older timestamps across reconnects.
+- The node validates the `online` Boolean and integer `timestamp`. It ignores older timestamps across reconnects to the same broker, tracking each broker separately.
 - A valid offline `STATE` triggers `NDEATH` and a reconnect, even before the first online message.
 - Set `primary_host_id` to `NULL` to require only the `NCMD` grant.
+
+With multiple brokers the node starts at the first URI and keeps only one session open. On offline `STATE`, connection loss or startup failure, it closes the current client and tries the next URI after one second, wrapping back to the first. The node allows 15 seconds for connection and then five seconds for subscription grants and, if configured, an online `STATE`. A single broker has no added startup deadline and waits indefinitely for `STATE`. Each new session must pass the birth gates again; `bdSeq` advances across brokers, not separately for each one. A healthy session stays on its current broker even if an earlier one recovers.
 
 The node assembles fragmented control messages up to 4096 bytes. A full MQTT event queue triggers a new session.
 On deliberate shutdown (including `restart`), the node publishes `NDEATH` before DISCONNECT. MQTT 5 also requires Disconnect with Will Message (reason `0x04`). Subscribers can receive a second `NDEATH` with the same `bdSeq` from the broker. If the explicit publish or reason setup fails, the node leaves the broker Will active.

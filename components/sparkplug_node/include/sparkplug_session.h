@@ -20,6 +20,7 @@ enum {
 };
 
 typedef struct {
+    const char *broker_uri;
     bool mqtt_configured;
     bool mqtt_started;
     bool mqtt_connected;

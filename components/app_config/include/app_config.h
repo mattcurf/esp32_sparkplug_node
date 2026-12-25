@@ -20,8 +20,10 @@ typedef struct {
     const char *password;
 } app_config_wifi_t;
 
+#define APP_CONFIG_MAX_BROKERS 8
+
 typedef struct {
-    const char *broker_uri;
+    const char *broker_uris[APP_CONFIG_MAX_BROKERS]; // Ordered, unused trailing slots are NULL.
     bool mqtt5;
     const char *username;
     const char *password;

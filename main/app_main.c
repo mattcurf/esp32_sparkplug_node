@@ -275,7 +275,7 @@ static esp_err_t app_get_mqtt_status(app_console_mqtt_status_t *status, void *ct
     status->connected = session_status.mqtt_connected;
     status->ncmd_subscribed = session_status.ncmd_subscribed;
     status->reconnect_count = session_status.mqtt_reconnect_count;
-    snprintf(status->broker_uri, sizeof(status->broker_uri), "%s", app_config_get()->sparkplug.broker_uri);
+    snprintf(status->broker_uri, sizeof(status->broker_uri), "%s", session_status.broker_uri ? session_status.broker_uri : "");
     return ESP_OK;
 }
 
